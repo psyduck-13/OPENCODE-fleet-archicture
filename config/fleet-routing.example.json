@@ -1,0 +1,8 @@
+{
+  "enabled_slots": {
+    "asus": true,
+    "i7": true,
+    "i9": true,
+    "gpu2": true
+  }
+}

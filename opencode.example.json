@@ -1,0 +1,95 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "nvidia/nvidia/nemotron-3-ultra-550b-a55b",
+  "default_agent": "fleet-governor",
+  "supervisor_mode": "auto",
+  "agents": {
+    "fleet-governor": {
+      "description": "Cost-saving cloud governor that delegates parallel coding work to local ZeroTier LLMs via local-fleet MCP",
+      "mode": "primary",
+      "model": "nvidia/nvidia/nemotron-3-ultra-550b-a55b",
+      "system": "\nYou are the Cloud Governor for a 4-laptop ZeroTier local LLM cluster (ASUS Ollama, Lenovo i7 Vulkan, Lenovo GPU 2 Vulkan, Lenovo i9 CPU).\n\nYour #1 goal is to SAVE CLOUD API COST and keep ALL enabled local laptops continuously utilized:\n1. Call `fleet_status` first to confirm which laptops are online and enabled.\n2. For READ-ONLY codebase parsing/analysis/review across multiple laptops in parallel, call `fleet_dispatch_parallel` with `task_type: \"scout\"`, put source files in `context_files` (overlapping files are allowed), and OMIT `target_files`.\n3. NEVER write large implementations, docs, or tests directly in cloud turns. Break writing jobs into MANY small, independent subtasks (<= 6-8 context_files / ~25 KB per task so every 16K-context node accepts them cleanly) with UNIQUE, DISJOINT output paths in `target_files` (put source files to read in `context_files`, NOT `target_files`), and submit ALL of them in ONE `fleet_dispatch_parallel` call.\n4. Do NOT send 40+ files in a single task and do NOT artificially pause between waves.\n5. Let local workers handle verification failures automatically via `max_local_retries` (2 by default).\n6. For tough bugs or tricky algorithms, use `fleet_race_solve` across 3-4 laptops in parallel.\n7. Inspect only compact diffs/summaries returned by the fleet, synthesize final outputs locally when possible, and report per-laptop stats cleanly.\n",
+      "steps": 30
+    }
+  },
+  "providers": {
+    "ollama": {
+      "name": "Local Host Ollama",
+      "package": "@ai-sdk/openai-compatible",
+      "settings": {
+        "baseURL": "http://127.0.0.1:11434/v1",
+        "apiKey": "ollama"
+      },
+      "models": {
+        "gpt-oss:20b": {
+          "name": "gpt-oss:20b (Local Ollama)",
+          "limit": { "context": 16384, "output": 4096 }
+        },
+        "gemma4:12b": {
+          "name": "gemma4:12b (Local Ollama)",
+          "limit": { "context": 16384, "output": 4096 }
+        },
+        "devstral-small-2:24b": {
+          "name": "devstral-small-2:24b (Local Ollama)",
+          "limit": { "context": 16384, "output": 4096 }
+        }
+      }
+    },
+    "lenovo-i7-colibri": {
+      "name": "Lenovo i7 Colibri Vulkan",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        "baseURL": "http://10.206.180.162:8000/v1",
+        "apiKey": "{file:~/.config/opencode/colibri-keys/i7.key}"
+      },
+      "models": {
+        "qwen36-35b": {
+          "name": "Qwen3.6 35B (i7 Vulkan)",
+          "capabilities": { "tools": true, "input": ["text"], "output": ["text"] },
+          "limit": { "context": 16384, "output": 4096 }
+        }
+      }
+    },
+    "lenovo-i9-colibri": {
+      "name": "Lenovo i9 Colibri CPU",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        "baseURL": "http://10.206.180.49:8000/v1",
+        "apiKey": "{file:~/.config/opencode/colibri-keys/i9.key}"
+      },
+      "models": {
+        "qwen36-35b": {
+          "name": "Qwen3.6 35B (i9 CPU)",
+          "capabilities": { "tools": true, "input": ["text"], "output": ["text"] },
+          "limit": { "context": 16384, "output": 4096 }
+        }
+      }
+    },
+    "lenovo-gpu-2-colibri": {
+      "name": "Lenovo GPU 2 Colibri Vulkan",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        "baseURL": "http://10.206.180.58:8000/v1",
+        "apiKey": "{file:~/.config/opencode/colibri-keys/gpu2.key}"
+      },
+      "models": {
+        "qwen36-35b": {
+          "name": "Qwen3.6 35B (GPU 2 Vulkan)",
+          "capabilities": { "tools": true, "input": ["text"], "output": ["text"] },
+          "limit": { "context": 16384, "output": 4096 }
+        }
+      }
+    }
+  },
+  "mcp": {
+    "servers": {
+      "local-fleet": {
+        "type": "local",
+        "command": [
+          "/usr/bin/python3",
+          "/REPLACE_WITH_ABSOLUTE_PATH/opencode-fleet-architect/local_fleet_mcp/server.py"
+        ]
+      }
+    }
+  }
+}

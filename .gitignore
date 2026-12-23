@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv*/
+venv/
+*.egg-info/
+
+# Runtime state & logs
+.control-center/
+.local-fleet-staging/
+orchestrator-v4-runs/
+logs/
+*.sqlite3
+*.sqlite3-*
+*.jsonl
+*.log
+
+# Secrets & machine-local configs (NEVER commit these)
+opencode.json
+.env
+.env.*
+*.key
+colibri-keys/
+*.pem
+id_rsa*
+id_ed25519*

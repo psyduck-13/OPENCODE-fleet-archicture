@@ -1,0 +1,1 @@
+dum-e ALL=(root) NOPASSWD: /usr/bin/systemctl start ollama.service, /usr/bin/systemctl stop ollama.service
