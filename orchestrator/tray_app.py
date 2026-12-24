@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Unified single-icon system tray host for OpenCode Fleet v2 widgets.
+"""Unified single-control launcher for OpenCode Fleet v2 widgets.
 
-Shows ONE top tray icon tailored to what is installed on this laptop:
-  - node         -> Node widget options only
-  - orchestrator -> Orchestrator widget options only
-  - both         -> Both Orchestrator & Node options combined under one icon
+GNOME Shell squashes QSystemTrayIcon pixmaps into a tiny ~22x22 square, so this
+uses a crisp, always-on-top rectangular `Fleet-Control` pill button (~118x30px,
+~3 cm wide) that opens the unified role-aware menu:
+  - node         -> Show Node, Refresh Node, Always on Top, Quit
+  - orchestrator -> Show Orchestrator, Refresh Masters, Always on Top, Quit
+  - both         -> Show Orchestrator, Show Node, Refresh All, Always on Top, Quit
 """
 from __future__ import annotations
 
@@ -34,47 +36,72 @@ def detect_installed_mode() -> str:
     return "node"
 
 
-def _make_icon(color_hex: str) -> G.QIcon:
-    pix = G.QPixmap(160, 48)
-    pix.fill(C.Qt.transparent)
-    p = G.QPainter(pix)
-    p.setRenderHint(G.QPainter.Antialiasing)
-    # Wide rectangular dark badge with accent border
-    p.setBrush(G.QColor("#0E141B"))
-    p.setPen(G.QPen(G.QColor(color_hex), 4))
-    p.drawRoundedRect(3, 3, 154, 42, 12, 12)
-    # Status node dot on the left
-    p.setPen(C.Qt.NoPen)
-    p.setBrush(G.QColor(color_hex))
-    p.drawEllipse(13, 17, 14, 14)
-    # Large crisp single-line label: "Fleet-Control"
-    p.setPen(G.QColor("#F8FAFC"))
-    f = p.font()
-    f.setPixelSize(20)
-    f.setBold(True)
-    p.setFont(f)
-    p.drawText(C.QRectF(30, 3, 124, 42), C.Qt.AlignCenter, "Fleet-Control")
-    p.end()
-    return G.QIcon(pix)
-
-
-def _toggle_widget(w: W.QWidget) -> None:
-    if w.isVisible():
-        w.hide()
-    else:
-        w.showNormal()
-        w.raise_()
-        w.activateWindow()
-
-
 def _show_widget(w: W.QWidget) -> None:
     w.showNormal()
     w.raise_()
     w.activateWindow()
 
 
+class FleetControlPill(W.QWidget):
+    """Draggable ~3 cm wide always-on-top `Fleet-Control` launcher pill button."""
+
+    def __init__(self, accent: str, menu: W.QMenu, on_left_click) -> None:
+        super().__init__()
+        self._menu = menu
+        self._on_left_click = on_left_click
+        self._drag_pos: C.QPoint | None = None
+        self._moved = False
+
+        self.setWindowTitle("Fleet-Control")
+        self.setWindowFlags(C.Qt.FramelessWindowHint | C.Qt.WindowStaysOnTopHint | C.Qt.Window)
+        self.setAttribute(C.Qt.WA_TranslucentBackground, True)
+        self.setFixedSize(124, 32)  # ~3.2 cm wide on standard 96-110 DPI laptop screens
+
+        lay = W.QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        self.pill = W.QFrame()
+        self.pill.setStyleSheet(
+            f"QFrame {{ background: #0E141B; border: 1.5px solid {accent}; border-radius: 15px; }}"
+            f"QFrame:hover {{ background: #162231; }}"
+        )
+        pl = W.QHBoxLayout(self.pill)
+        pl.setContentsMargins(11, 0, 11, 0)
+        pl.setSpacing(6)
+        dot = W.QLabel("●")
+        dot.setStyleSheet(f"color: {accent}; font-size: 11px; background: transparent; border: 0;")
+        txt = W.QLabel("Fleet-Control")
+        txt.setStyleSheet("color: #F8FAFC; font-size: 12px; font-weight: 700; background: transparent; border: 0;")
+        pl.addWidget(dot)
+        pl.addWidget(txt)
+        lay.addWidget(self.pill)
+
+        # Position cleanly near top-right corner of primary screen
+        screen = W.QApplication.primaryScreen()
+        if screen:
+            geo = screen.availableGeometry()
+            self.move(geo.right() - self.width() - 18, geo.top() + 8)
+
+    def mousePressEvent(self, event: G.QMouseEvent) -> None:
+        if event.button() == C.Qt.RightButton:
+            self._menu.exec(event.globalPosition().toPoint())
+            return
+        if event.button() == C.Qt.LeftButton:
+            self._drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            self._moved = False
+
+    def mouseMoveEvent(self, event: G.QMouseEvent) -> None:
+        if self._drag_pos is not None and event.buttons() & C.Qt.LeftButton:
+            self._moved = True
+            self.move(event.globalPosition().toPoint() - self._drag_pos)
+
+    def mouseReleaseEvent(self, event: G.QMouseEvent) -> None:
+        if event.button() == C.Qt.LeftButton and not self._moved:
+            self._menu.exec(self.mapToGlobal(C.QPoint(0, self.height() + 4)))
+        self._drag_pos = None
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Unified Fleet v2 System Tray Launcher")
+    parser = argparse.ArgumentParser(description="Unified Fleet-Control Launcher")
     parser.add_argument("--mode", choices=("auto", "node", "orchestrator", "both"), default="auto")
     parser.add_argument("--agent-url", default=os.environ.get("FLEET_AGENT_URL", "http://127.0.0.1:9100"))
     args = parser.parse_args()
@@ -91,34 +118,28 @@ def main() -> int:
     if mode in ("node", "both"):
         node_w = NodeWidget(agent_url=args.agent_url, show_tray=False)
 
-    # Single unified tray icon
     accent = "#38BDF8" if mode in ("orchestrator", "both") else "#22C55E"
-    tray = W.QSystemTrayIcon(_make_icon(accent), app)
-    tray.setToolTip(
-        "Fleet-Control (Orchestrator + Node)" if mode == "both"
-        else ("Fleet-Control (Orchestrator)" if mode == "orchestrator" else "Fleet-Control (Node)")
-    )
 
     menu = W.QMenu()
+    menu.setStyleSheet(
+        "QMenu { background: #101824; color: #F1F5F9; border: 1px solid #334155; border-radius: 8px; padding: 4px; }"
+        "QMenu::item { padding: 6px 14px; border-radius: 5px; font-size: 12px; }"
+        "QMenu::item:selected { background: #2563EB; color: #FFFFFF; }"
+    )
 
     if orch_w is not None:
-        act_so = menu.addAction("Show Orchestrator")
-        act_so.triggered.connect(lambda: _show_widget(orch_w))
+        menu.addAction("Show Orchestrator").triggered.connect(lambda: _show_widget(orch_w))
     if node_w is not None:
-        act_sn = menu.addAction("Show Node")
-        act_sn.triggered.connect(lambda: _show_widget(node_w))
+        menu.addAction("Show Node").triggered.connect(lambda: _show_widget(node_w))
 
     menu.addSeparator()
 
     if mode == "both":
-        act_ref = menu.addAction("Refresh All")
-        act_ref.triggered.connect(lambda: (orch_w.on_refresh_master(), node_w._on_refresh()))
+        menu.addAction("Refresh All").triggered.connect(lambda: (orch_w.on_refresh_master(), node_w._on_refresh()))
     elif orch_w is not None:
-        act_ref = menu.addAction("Refresh Masters")
-        act_ref.triggered.connect(orch_w.on_refresh_master)
+        menu.addAction("Refresh Masters").triggered.connect(orch_w.on_refresh_master)
     elif node_w is not None:
-        act_ref = menu.addAction("Refresh Node")
-        act_ref.triggered.connect(node_w._on_refresh)
+        menu.addAction("Refresh Node").triggered.connect(node_w._on_refresh)
 
     act_pin = menu.addAction("Always on Top")
     act_pin.setCheckable(True)
@@ -134,29 +155,10 @@ def main() -> int:
 
     act_pin.triggered.connect(_set_all_pin)
     menu.addSeparator()
+    menu.addAction("Quit").triggered.connect(app.quit)
 
-    act_quit = menu.addAction("Quit")
-    act_quit.triggered.connect(app.quit)
-
-    tray.setContextMenu(menu)
-
-    def _on_tray_click(reason) -> None:
-        if reason != W.QSystemTrayIcon.Trigger:
-            return
-        if mode == "both" and orch_w is not None and node_w is not None:
-            if orch_w.isVisible() or node_w.isVisible():
-                orch_w.hide()
-                node_w.hide()
-            else:
-                _show_widget(orch_w)
-                _show_widget(node_w)
-        elif orch_w is not None:
-            _toggle_widget(orch_w)
-        elif node_w is not None:
-            _toggle_widget(node_w)
-
-    tray.activated.connect(_on_tray_click)
-    tray.show()
+    pill = FleetControlPill(accent, menu, None)
+    pill.show()
 
     # Show widgets neatly side-by-side when both are enabled
     if orch_w is not None and node_w is not None:
