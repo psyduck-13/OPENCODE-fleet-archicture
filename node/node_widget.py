@@ -294,7 +294,7 @@ class NodeWidget(W.QWidget):
     _snapshot_ready = C.Signal(dict)
     _action_done = C.Signal(str, bool)
 
-    def __init__(self, agent_url: str = DEFAULT_AGENT_URL, parent=None):
+    def __init__(self, agent_url: str = DEFAULT_AGENT_URL, parent=None, show_tray: bool = True):
         super().__init__(parent)
         self.agent_url = agent_url.rstrip("/")
         self._drag_pos: C.QPoint | None = None
@@ -310,7 +310,7 @@ class NodeWidget(W.QWidget):
         self.setAttribute(C.Qt.WA_TranslucentBackground, True)
         self.setFixedWidth(332)
         self.setStyleSheet(NODE_STYLE)
-        self._tray = self._setup_tray()
+        self._tray = self._setup_tray() if show_tray else None
 
         outer = W.QVBoxLayout(self)
         outer.setContentsMargins(6, 6, 6, 6)

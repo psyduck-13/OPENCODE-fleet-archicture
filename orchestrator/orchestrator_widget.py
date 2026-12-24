@@ -423,7 +423,7 @@ class OrchestratorWidget(W.QWidget):
     _feedback_ready = C.Signal(str, bool)
     _probe_result_ready = C.Signal(str, bool, str)
 
-    def __init__(self, client: FleetClient | None = None, parent=None):
+    def __init__(self, client: FleetClient | None = None, parent=None, show_tray: bool = True):
         super().__init__(parent)
         self.client = client or FleetClient()
         self._drag_pos: C.QPoint | None = None
@@ -436,7 +436,7 @@ class OrchestratorWidget(W.QWidget):
         self.setAttribute(C.Qt.WA_TranslucentBackground, True)
         self.setFixedWidth(420)
         self.setStyleSheet(ORCH_STYLE)
-        self._tray = self._setup_tray()
+        self._tray = self._setup_tray() if show_tray else None
 
         outer = W.QVBoxLayout(self)
         outer.setContentsMargins(6, 6, 6, 6)

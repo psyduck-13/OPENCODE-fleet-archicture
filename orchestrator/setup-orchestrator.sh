@@ -162,6 +162,7 @@ set -euo pipefail
 LOG="\${HOME}/.cache/fleet-orchestrator-widget.log"
 mkdir -p "\$(dirname "\$LOG")"
 if [[ "\${1:-}" == "--stop" ]]; then
+  pkill -f "orchestrator/tray_app.py" 2>/dev/null || true
   pkill -f "orchestrator/orchestrator_widget.py" 2>/dev/null || true
   echo "Fleet Orchestrator widget stopped."
   exit 0
@@ -170,13 +171,15 @@ fi
 QT_PLAT="\${QT_QPA_PLATFORM:-xcb}"
 if [[ "\${1:-}" == "--foreground" ]]; then
   shift
-  exec env QT_QPA_PLATFORM="\$QT_PLAT" "${VENV_DIR}/bin/python" "${REPO_ROOT}/orchestrator/orchestrator_widget.py" "\$@"
+  exec env QT_QPA_PLATFORM="\$QT_PLAT" "${VENV_DIR}/bin/python" "${REPO_ROOT}/orchestrator/tray_app.py" --mode auto "\$@"
 fi
+pkill -f "orchestrator/tray_app.py" 2>/dev/null || true
+pkill -f "node/node_widget.py" 2>/dev/null || true
 pkill -f "orchestrator/orchestrator_widget.py" 2>/dev/null || true
-nohup env QT_QPA_PLATFORM="\$QT_PLAT" "${VENV_DIR}/bin/python" "${REPO_ROOT}/orchestrator/orchestrator_widget.py" "\$@" >"\$LOG" 2>&1 < /dev/null &
+nohup env QT_QPA_PLATFORM="\$QT_PLAT" "${VENV_DIR}/bin/python" "${REPO_ROOT}/orchestrator/tray_app.py" --mode auto "\$@" >"\$LOG" 2>&1 < /dev/null &
 PID=\$!
 disown "\$PID" 2>/dev/null || true
-echo "fleet-ui launched in background (PID \$PID). Use the top tray icon for Show / Refresh / Quit."
+echo "fleet-ui launched in background (PID \$PID). Single unified tray icon active."
 EOF
 chmod +x "${HOME}/.local/bin/fleet-ui"
 systemctl --user daemon-reload
