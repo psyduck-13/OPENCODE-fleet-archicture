@@ -28,7 +28,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from orchestrator.fleet_client import FleetClient, codex_limits
+from orchestrator.fleet_client import FleetClient, codex_limits, opencode_active_context
 from orchestrator.state import FleetStateStore, load_json_safe
 
 ORCH_STYLE = """
@@ -707,10 +707,15 @@ class OrchestratorWidget(W.QWidget):
         threading.Thread(target=_work, daemon=True).start()
 
     def on_select_master(self, master_id: str) -> None:
-        self.client.store.set_master(master_id)
+        if hasattr(self.client, "set_master_synced"):
+            ok, msg = self.client.set_master_synced(master_id)
+            fb = f"Master -> {master_id.upper()} ({'synced' if ok else msg})"
+        else:
+            self.client.store.set_master(master_id)
+            ok, fb = True, f"Master switched to {master_id.upper()}"
         color = {"deepseek": "#38BDF8", "nemotron": "#91CF42", "openai": "#A78BFA"}.get(master_id, "#38BDF8")
-        self._set_master_pending(color, f"Switching Master to {master_id.upper()}…", master_id)
-        self._show_feedback(f"Master switched to {master_id.upper()}", True)
+        self._set_master_pending(color, fb, master_id)
+        self._show_feedback(fb, ok)
         self.poll_async()
 
     def on_toggle_node(self, node_id: str, enabled: bool) -> None:
@@ -785,6 +790,9 @@ class OrchestratorWidget(W.QWidget):
             pp = state.get("active_plan_path")
             if pp:
                 plan_info = load_json_safe(Path(pp))
+            oc_ctx = opencode_active_context()
+            if oc_ctx.get("mode") and oc_ctx["mode"] != state.get("active_mode"):
+                state["active_mode"] = oc_ctx["mode"]
             self._snapshot_ready.emit({
                 "state": state,
                 "master": master,
@@ -792,6 +800,7 @@ class OrchestratorWidget(W.QWidget):
                 "nodes": nodes,
                 "codex": self._codex_cache,
                 "plan": plan_info,
+                "oc_ctx": oc_ctx,
             })
 
         threading.Thread(target=_fetch, daemon=True).start()
@@ -807,6 +816,15 @@ class OrchestratorWidget(W.QWidget):
 
         mode = str(state.get("active_mode", "plan")).upper()
         self.mode_badge.setText(mode)
+        mode_colors = {
+            "PLAN": ("#1E3A8A", "#BFDBFE"),
+            "EXECUTE": ("#14532D", "#86EFAC"),
+            "ANALYZE": ("#4C1D95", "#DDD6FE"),
+        }
+        mbg, mfg = mode_colors.get(mode, ("#1E3A8A", "#BFDBFE"))
+        self.mode_badge.setStyleSheet(
+            f"background: {mbg}; color: {mfg}; border-radius: 5px; padding: 2px 7px; font-size: 10px; font-weight: 700;"
+        )
 
         accents = {"deepseek": "#38BDF8", "nemotron": "#91CF42", "openai": "#A78BFA"}
         by_id = {m.get("id"): m for m in (snap.get("all_masters") or [master]) if m.get("id")}

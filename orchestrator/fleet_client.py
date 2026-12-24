@@ -89,6 +89,77 @@ def opencode_live_usage(provider_id: str, window_hours: int = 24) -> dict[str, A
     return out
 
 
+def opencode_active_context() -> dict[str, str]:
+    """Read OpenCode's most recent active agent/mode and provider from opencode.db & model.json."""
+    out = {"agent": "", "mode": "", "provider": ""}
+    db_path = Path.home() / ".local" / "share" / "opencode" / "opencode.db"
+    if db_path.is_file():
+        try:
+            with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.0) as db:
+                row = db.execute(
+                    "SELECT data FROM session_message WHERE type='assistant' ORDER BY time_created DESC LIMIT 1"
+                ).fetchone()
+            if row and row[0]:
+                d = json.loads(row[0])
+                agent = str(d.get("agent") or "").lower()
+                if agent:
+                    out["agent"] = agent
+                    if "plan" in agent:
+                        out["mode"] = "plan"
+                    elif "exec" in agent:
+                        out["mode"] = "execute"
+                    elif "analy" in agent:
+                        out["mode"] = "analyze"
+                pid = str((d.get("model") or {}).get("providerID") or "").lower()
+                if pid:
+                    out["provider"] = pid
+        except Exception:
+            pass
+    if not out["provider"]:
+        mpath = Path.home() / ".local" / "state" / "opencode" / "model.json"
+        if mpath.is_file():
+            try:
+                recent = (json.loads(mpath.read_text(encoding="utf-8")).get("recent") or [])
+                if recent and isinstance(recent[0], dict):
+                    out["provider"] = str(recent[0].get("providerID") or "").lower()
+            except Exception:
+                pass
+    return out
+
+
+def sync_master_to_opencode(master_id: str, masters_config_path: Path | None = None) -> tuple[bool, str]:
+    """Update ~/.config/opencode/opencode.json so OpenCode uses the Master chosen in the widget."""
+    oc_path = Path.home() / ".config" / "opencode" / "opencode.json"
+    if not oc_path.is_file():
+        return False, "opencode.json not found"
+    masters_cfg = load_masters_config(masters_config_path).get("masters", {})
+    info = masters_cfg.get(master_id)
+    if not info:
+        return False, f"Unknown master: {master_id}"
+    model_ref = f"{info['provider']}/{info['model']}"
+    try:
+        cfg = json.loads(oc_path.read_text(encoding="utf-8"))
+        cfg["model"] = model_ref
+        for agent_name in ("fleet-plan", "fleet-execute", "fleet-analyze"):
+            if isinstance(cfg.get("agents", {}).get(agent_name), dict):
+                cfg["agents"][agent_name]["model"] = model_ref
+        tmp = oc_path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(oc_path)
+    except Exception as exc:
+        return False, str(exc)
+
+    # Also notify running OpenCode server if available (non-blocking)
+    for cli in (shutil.which("opencode"), str(Path.home() / ".opencode" / "bin" / "opencode")):
+        if cli and Path(cli).is_file():
+            try:
+                subprocess.Popen([cli, "reload"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                break
+            except Exception:
+                pass
+    return True, f"Synced OpenCode model -> {model_ref}"
+
+
 def codex_limits() -> dict[str, Any]:
     """Query Codex app-server with unbuffered os.read() so it never deadlocks."""
     codex_bin = find_codex_binary()
@@ -195,6 +266,10 @@ class FleetClient:
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         with self._opener.open(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8", errors="replace"))
+
+    def set_master_synced(self, master_id: str) -> tuple[bool, str]:
+        self.store.set_master(master_id)
+        return sync_master_to_opencode(master_id, self.masters_config_path)
 
     def get_active_master(self) -> dict[str, Any]:
         state = self.store.read()
