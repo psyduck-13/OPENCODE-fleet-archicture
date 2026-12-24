@@ -1,173 +1,64 @@
-# OpenCode Fleet Architect
+# OpenCode Fleet v2 (Ollama-Only Automated Cluster)
 
-A self-hosted **OpenCode MCP plugin** and **floating Qt status widget** that lets a cloud architect model (**NVIDIA Nemotron**, **OpenAI GPT / Codex**, or any OpenCode-supported frontier model) orchestrate parallel development and codebase parsing across **4 local laptops connected over ZeroTier VPN** — saving cloud API tokens while keeping all enabled local GPUs/CPUs busy.
+Config-driven **OpenCode 3-mode MCP orchestrator** and **PySide6 floating status/control widgets** for managing a multi-laptop **ZeroTier Ollama cluster** — with one-command automated setup, live telemetry, remote model switching, and selectable Master models.
 
-## Architecture
+## Features
 
-```
-┌──────────────────────────────────────────────────────────────────────┐
-│  OpenCode UI  (agent: fleet-governor · NVIDIA Nemotron / OpenAI GPT) │
-└───────────────────────────────┬──────────────────────────────────────┘
-                                │ stdio MCP (JSON-RPC)
-                                ▼
-┌──────────────────────────────────────────────────────────────────────┐
-│  local_fleet_mcp/server.py  +  fleet_engine.py                       │
-│  • Dynamic work-stealing queue across all enabled online nodes       │
-│  • Read-only parallel scouting (context_files, no target_files)      │
-│  • Strict 16K context budgeting & automatic local verify-retry loop  │
-│  • Reads .control-center/fleet-routing.json live for slot checkboxes │
-└───────────┬───────────────┬──────────────────┬───────────────────────┘
-            │               │                  │
-            ▼               ▼                  ▼
-      ASUS (Local)     Lenovo i7 (ZT)    Lenovo GPU 2 (ZT)   Lenovo i9 (ZT)
-    Ollama :11434    Colibri :8000 /     Colibri :8000 /     Colibri :8000 /
-                     Ollama  :11434      Ollama  :11434      Ollama  :11434
+- **Automated Setup (`./install.sh`)**:
+  - Detects existing installations, verifies SHA-256 codebase fingerprint against `~/.config/fleet-v2/install.sha256`, and offers **`Update`**, **`Reinstall`**, or **`Quit untouched`**.
+  - Supports **Worker Node (`--node`)**, **Orchestrator (`--orchestrator`)**, and **Hybrid (`--both`)**.
+  - Auto-installs OpenCode CLI (orchestrator/hybrid), Ollama (node), `PySide6` (supports both `uv` and `pip`/`ensurepip`), systemd user units, passwordless sudoers, and ZeroTier firewall rules.
+- **Dedicated Tooling**:
+  - `pair-key.sh` — Shared bearer token pairing (`--orchestrator`, `--node`, `--hybrid`), saved with `0600` permissions.
+  - `sync-ollama-models.sh` — Declarative Ollama model manager (`DESIRED_MODELS` list, `--dry-run`, `--prune`, `--add`, `--remove`).
+  - `uninstall.sh` — Clean removal (`--purge`, `--system`, `--all`; keeps Ollama & downloaded models).
+- **Worker Node Widget (`node-setup`)**:
+  - Standardized 5-state badges: `NotAvailable` · `NotEnabled` · `ON-(invoked)` · `ON-(idle)` · `ON-(running)`.
+  - Circular speedometer gauges for **CPU / GPU (VRAM) / RAM** + vertical red **Temperature (°C)** bar.
+  - Compact **Active User** strip showing system name & IP currently using the node.
+  - **Orchestrator Engagement Toggle** (`ORCHESTRATOR: ENGAGED` ↔ `DISABLED (LOCAL)` unlocking **Terminal** with automatic `OLLAMA_HOST`).
+  - Strictly separated controls: **`↻` Refresh**, **`Start`**, **`Stop`** (with `ollama serve` fallback), **`Load`**, **`Unload`**, translucent readable model dropdown, animated feedback bar, **`On Top` / `Float`** button (XWayland `xcb`), and system tray menu (`Show` / `Refresh` / `Always on Top` / `Quit`).
+- **Orchestrator Widget (`fleet-ui`)**:
+  - **3-way Master selector** (`DeepSeek DGX` / `NVIDIA Nemotron` / `OpenAI GPT`) synced live to OpenCode MCP.
+  - Displays **all 3 Masters' stats simultaneously**, with dedicated **`↻` Refresh** and **`Probe`** buttons (with always-on-top **Probe Result popup**).
+  - Inactive Master rows stay flat/static unless probed/refreshed.
+  - **Auto-sorting node cards** (Involved → Online → Offline) with live checkboxes, `Ollama: RUNNING · Loaded: <model>` status, live model sync across both widgets, per-node **`↻`** & **`Probe`** popup, **`Start`/`Stop`**, **`Load`/`Unload`** (with direct Ollama fallback), and `On Top` / tray menu.
+- **3-Mode OpenCode MCP (`mcp_server/`)**:
+  - **Planning (`fleet-plan`)** → saves task breakdown & verification checklist to `.fleet/plan.json`.
+  - **Execution (`fleet-execute`)** → dispatches to enabled/online/unlocked Ollama nodes with automatic `verify → feedback-retry → switch-model → escalate-to-master` (uses `PYTHONDONTWRITEBYTECODE=1`).
+  - **Analysis (`fleet-analyze`)** → re-runs every checklist command and records pass/fail evidence.
 
-┌──────────────────────────────────────────────────────────────────────┐
-│  llm-status floating widget (control_center/status_widget.py)        │
-│  • OpenAI card: active OpenCode account + 5h/weekly used & avail     │
-│  • Nemotron card: connectivity, RTT latency, live tok/s & tokens     │
-│  • Local cards: Start/Stop, live activity bar, enable/disable box    │
-└──────────────────────────────────────────────────────────────────────┘
-```
-
-## Directory Structure
-
-```text
-opencode-fleet-architect/
-├── opencode.example.json          # Sanitized OpenCode config template (fleet-governor + MCP)
-├── config/
-│   └── fleet-routing.example.json # Example per-laptop checkbox routing config
-├── local_fleet_mcp/               # OpenCode stdio MCP server & parallel engine
-│   ├── server.py                  # MCP protocol server & tool schemas
-│   ├── fleet_engine.py            # Work-stealing dispatcher, read-only scout, verify-retry
-│   ├── fleet_config.py            # Worker registry, ZeroTier probing, routing persistence
-│   └── README.md                  # MCP tool reference
-├── control_center/                # Floating llm-status widget & backend monitor
-│   ├── status_widget.py           # PySide6 floating widget UI
-│   ├── status_app.py              # Standalone widget launcher
-│   ├── backend.py                 # Background polling, SSH/systemctl control, telemetry
-│   ├── fleet.py                   # OpenCode DB live usage, active accounts, Codex limits
-│   └── requirements.txt           # Python dependencies for the widget
-├── scripts/
-│   ├── link_lenovo_ollama.sh      # Configure Ollama alongside Colibri on Lenovo ZT nodes
-│   └── control-center/            # Installer, SSH, sudoers & user-service templates
-├── tests/
-│   ├── test_local_fleet_mcp.py    # MCP engine, work-stealing, checkbox & protocol tests
-│   └── control_center/            # Widget & backend unit tests
-└── *.py                           # Shared root telemetry/orchestrator modules
-```
-
-## Prerequisites
-
-- **Linux** host (controller laptop, e.g. ASUS) running Python 3.10+
-- **[OpenCode](https://opencode.ai)** CLI/UI installed (`~/.opencode/bin/opencode`)
-- **ZeroTier VPN** connecting your controller and worker laptops
-- **Ollama** on the controller (`127.0.0.1:11434`) and **Colibri** (`:8000`) and/or **Ollama** (`:11434`) on each worker laptop
-- Passwordless **SSH** keys configured from controller to each worker laptop (see `scripts/control-center/ssh-config.example`)
-- OpenCode auth configured for **NVIDIA** and/or **OpenAI** (`opencode auth login`)
-
-## Quick Setup (Replicate from Scratch)
-
-### 1. Clone and create the Python environment
+## Quick Start
 
 ```bash
-git clone <your-repo-url> opencode-fleet-architect
-cd opencode-fleet-architect
+# Interactive setup (auto-detects existing installs, verifies version, offers Update/Reinstall/Quit)
+./install.sh
 
-python3 -m venv .venv-control-center
-.venv-control-center/bin/pip install -r control_center/requirements.txt
+# Direct flags
+./install.sh --orchestrator
+./install.sh --node --node-id lenovo-i9 --name Lenovo_P14-i9 --ip 10.206.180.49
+./install.sh --both --node-id asus-tuf --name ASUS-TUF --ip 10.206.180.21
+
+# Launch widgets (run in background with top system tray icon)
+fleet-ui       # Orchestrator Widget (ASUS)
+node-setup     # Node Widget (every worker laptop)
+
+# Token pairing & model sync
+./pair-key.sh
+./sync-ollama-models.sh
+
+# OpenCode login (only manual step for Nemotron / OpenAI)
+opencode auth login
+opencode       # press Tab to switch between fleet-plan / fleet-execute / fleet-analyze
 ```
 
-### 2. Configure OpenCode (`opencode.json`)
-
-Copy the example config and replace the placeholder paths and ZeroTier IPs with your own:
+## Tests
 
 ```bash
-cp opencode.example.json opencode.json
-# Edit opencode.json:
-#  - Update /REPLACE_WITH_ABSOLUTE_PATH/opencode-fleet-architect/local_fleet_mcp/server.py
-#  - Update each worker's ZeroTier IP (baseURL) and model names
-```
-
-Create API key files for any Colibri endpoints (never commit these!):
-
-```bash
-mkdir -p ~/.config/opencode/colibri-keys
-chmod 700 ~/.config/opencode/colibri-keys
-echo "YOUR_I7_KEY" > ~/.config/opencode/colibri-keys/i7.key
-echo "YOUR_I9_KEY" > ~/.config/opencode/colibri-keys/i9.key
-echo "YOUR_GPU2_KEY" > ~/.config/opencode/colibri-keys/gpu2.key
-chmod 600 ~/.config/opencode/colibri-keys/*.key
-```
-
-To make `fleet-governor` and `local-fleet` available from **any** project directory, merge the `agents.fleet-governor` and `mcp.servers.local-fleet` sections into `~/.config/opencode/opencode.json`.
-
-### 3. Configure SSH & sudoers for remote Start/Stop (optional)
-
-1. Copy `scripts/control-center/ssh-config.example` into `~/.ssh/config` and update host IPs/usernames.
-2. Run `scripts/control-center/prepare-ssh.sh` to verify SSH host keys and connectivity.
-3. For local `ollama.service` control without password prompts, review `scripts/control-center/ollama.sudoers.example` and install via `sudo visudo -f /etc/sudoers.d/llm-ollama`.
-
-### 4. Optional: Link Ollama alongside Colibri on Lenovo worker laptops
-
-If your worker laptops also have Ollama installed:
-
-```bash
-# Configure systemd drop-in (0.0.0.0:11434), sudoers, UFW (ZeroTier subnet only) & OpenCode providers
-./scripts/link_lenovo_ollama.sh
-
-# Switch all 3 workers to Ollama (stops Colibri first to avoid VRAM collisions)
-./scripts/link_lenovo_ollama.sh --switch ollama
-
-# Switch back to Colibri anytime
-./scripts/link_lenovo_ollama.sh --switch colibri
-```
-
-### 5. Install and launch the `llm-status` floating widget
-
-```bash
-./scripts/control-center/install-status-service.sh
-systemctl --user status llm-status.service
-```
-
-The widget provides:
-- **OpenAI GPT card**: active OpenCode account, 5h/weekly **used & available** limits (via unbuffered `codex app-server` JSON-RPC)
-- **NVIDIA Nemotron card**: connectivity, RTT latency, live `tok/s`, requests, tokens, and activity bar (read-only from `~/.local/share/opencode/opencode.db`)
-- **Local LLM cards**: Start/Stop buttons with visual feedback, live activity bars, and **enable/disable checkboxes** persisted to `.control-center/fleet-routing.json`
-
-### 6. Use in OpenCode
-
-```bash
-cd /path/to/your-project
-opencode
-```
-
-Press **`Tab`** inside OpenCode to switch to the **`fleet-governor`** agent. Unchecked laptops in `llm-status` are automatically skipped with zero errors.
-
-## Available MCP Tools
-
-| Tool | Purpose |
-|---|---|
-| `fleet_status` | Live health, ZeroTier latency, enabled slots, and ready models |
-| `fleet_dispatch_parallel` | Work-stealing parallel execution across all enabled online nodes (supports both **write** tasks with disjoint `target_files` and **read-only** `scout` tasks with overlapping `context_files`) |
-| `fleet_run_task` | Single governed task with automated local verify-and-retry |
-| `fleet_race_solve` | Best-of-N parallel racing across 3–4 nodes using `verify_cmd` |
-| `fleet_local_scout` | Cheap read-only codebase summary to save cloud tokens |
-| `fleet_apply_result` | Atomically apply staged candidate files after diff review |
-| `fleet_control_node` | Start/stop a local node (`asus`, `i7`, `i9`, `gpu2`) |
-
-## Running Tests
-
-```bash
-QT_QPA_PLATFORM=offscreen .venv-control-center/bin/python -m unittest -v \
-  tests/test_local_fleet_mcp.py \
-  tests/control_center/test_status_widget.py \
-  tests/control_center/test_backend.py
+python3 -m unittest -v tests/test_fleet_v2.py
 ```
 
 ## Security Notes
 
-- Never commit `opencode.json`, `.env`, `*.key`, `colibri-keys/`, or `.control-center/` (all excluded in `.gitignore`).
-- `local_fleet_mcp` rejects path traversal (`../`) and any absolute path outside the active `workspace_dir`.
-- `control_center/fleet.py` reads `~/.local/share/opencode/opencode.db` strictly read-only (`mode=ro`) and never exposes raw tokens or API keys.
+- Never commit `config/fleet.json`, `config/masters.json`, `opencode.json`, `*.token`, or `*.key` (excluded in `.gitignore`).
+- `node_agent.py` enforces bearer-token authentication on ZeroTier endpoints and rejects remote control with `HTTP 403` when disabled by the node owner.

@@ -1,0 +1,172 @@
+"""Shared atomic configuration, state, token, and path helpers for OpenCode Fleet v2."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import tempfile
+import threading
+import time
+from typing import Any
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+CONFIG_DIR = PROJECT_ROOT / "config"
+FLEET_CONFIG_PATH = CONFIG_DIR / "fleet.json"
+FLEET_EXAMPLE_PATH = CONFIG_DIR / "fleet.example.json"
+MASTERS_CONFIG_PATH = CONFIG_DIR / "masters.json"
+MASTERS_EXAMPLE_PATH = CONFIG_DIR / "masters.example.json"
+DEFAULT_STATE_DIR = Path.home() / ".config" / "fleet-v2"
+STATE_FILE_NAME = "fleet_state.json"
+TOKEN_FILE_NAME = "node.token"
+VALID_MASTERS = ("deepseek", "nemotron", "openai")
+VALID_MODES = ("plan", "execute", "analyze")
+
+_LOCK = threading.RLock()
+
+
+def atomic_write_json(path: Path, data: dict[str, Any]) -> None:
+    """Atomically write JSON with fsync + os.replace so concurrent readers never see partial files."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".fleet-", suffix=".tmp")
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def load_json_safe(path: Path, fallback: dict[str, Any] | None = None) -> dict[str, Any]:
+    path = Path(path)
+    if not path.is_file():
+        return dict(fallback or {})
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else dict(fallback or {})
+    except Exception:
+        return dict(fallback or {})
+
+
+def resolve_fleet_config_path(custom: Path | None = None) -> Path:
+    if custom and Path(custom).is_file():
+        return Path(custom)
+    if FLEET_CONFIG_PATH.is_file():
+        return FLEET_CONFIG_PATH
+    return FLEET_EXAMPLE_PATH
+
+
+def resolve_masters_config_path(custom: Path | None = None) -> Path:
+    if custom and Path(custom).is_file():
+        return Path(custom)
+    if MASTERS_CONFIG_PATH.is_file():
+        return MASTERS_CONFIG_PATH
+    return MASTERS_EXAMPLE_PATH
+
+
+def load_fleet_config(custom: Path | None = None) -> dict[str, Any]:
+    return load_json_safe(resolve_fleet_config_path(custom), {"version": 2, "nodes": []})
+
+
+def load_masters_config(custom: Path | None = None) -> dict[str, Any]:
+    return load_json_safe(resolve_masters_config_path(custom), {"default_master": "deepseek", "masters": {}})
+
+
+def load_node_token(state_dir: Path = DEFAULT_STATE_DIR) -> str:
+    env_tok = os.environ.get("FLEET_NODE_TOKEN", "").strip()
+    if env_tok:
+        return env_tok
+    token_path = Path(state_dir) / TOKEN_FILE_NAME
+    if token_path.is_file():
+        return token_path.read_text(encoding="utf-8").strip()
+    return ""
+
+
+class FleetStateStore:
+    """Thread-safe shared state store connecting Orchestrator Widget <-> OpenCode MCP.
+
+    Stores:
+      - active_master: "deepseek" | "nemotron" | "openai"
+      - active_mode: "plan" | "execute" | "analyze"
+      - enabled_nodes: {node_id: bool}  (user's Usage toggle in Orchestrator Widget)
+      - selected_models: {node_id: model_name}
+      - active_plan_path: optional path to active .fleet/plan.json
+      - updated_at: epoch seconds
+    """
+
+    def __init__(self, state_path: Path | None = None, fleet_config_path: Path | None = None):
+        self.state_path = Path(state_path) if state_path else (DEFAULT_STATE_DIR / STATE_FILE_NAME)
+        self.fleet_config_path = fleet_config_path
+
+    def _defaults(self) -> dict[str, Any]:
+        cfg = load_fleet_config(self.fleet_config_path)
+        enabled = {n["id"]: bool(n.get("enabled", False)) for n in cfg.get("nodes", []) if n.get("id")}
+        return {
+            "version": 2,
+            "active_master": cfg.get("active_master", "deepseek")
+            if cfg.get("active_master") in VALID_MASTERS
+            else "deepseek",
+            "active_mode": "plan",
+            "enabled_nodes": enabled,
+            "selected_models": {},
+            "active_plan_path": "",
+            "updated_at": time.time(),
+        }
+
+    def read(self) -> dict[str, Any]:
+        with _LOCK:
+            base = self._defaults()
+            saved = load_json_safe(self.state_path)
+            if not saved:
+                return base
+            if saved.get("active_master") in VALID_MASTERS:
+                base["active_master"] = saved["active_master"]
+            if saved.get("active_mode") in VALID_MODES:
+                base["active_mode"] = saved["active_mode"]
+            if isinstance(saved.get("enabled_nodes"), dict):
+                base["enabled_nodes"].update({k: bool(v) for k, v in saved["enabled_nodes"].items()})
+            if isinstance(saved.get("selected_models"), dict):
+                base["selected_models"].update({k: str(v) for k, v in saved["selected_models"].items() if v})
+            if isinstance(saved.get("active_plan_path"), str):
+                base["active_plan_path"] = saved["active_plan_path"]
+            base["updated_at"] = saved.get("updated_at", base["updated_at"])
+            return base
+
+    def update(self, **changes: Any) -> dict[str, Any]:
+        with _LOCK:
+            data = self.read()
+            if "active_master" in changes:
+                m = str(changes["active_master"]).lower()
+                if m not in VALID_MASTERS:
+                    raise ValueError(f"Invalid master '{m}'. Choose one of: {', '.join(VALID_MASTERS)}")
+                data["active_master"] = m
+            if "active_mode" in changes:
+                mode = str(changes["active_mode"]).lower()
+                if mode not in VALID_MODES:
+                    raise ValueError(f"Invalid mode '{mode}'. Choose one of: {', '.join(VALID_MODES)}")
+                data["active_mode"] = mode
+            if "enabled_nodes" in changes and isinstance(changes["enabled_nodes"], dict):
+                data["enabled_nodes"].update({k: bool(v) for k, v in changes["enabled_nodes"].items()})
+            if "selected_models" in changes and isinstance(changes["selected_models"], dict):
+                data["selected_models"].update({k: str(v) for k, v in changes["selected_models"].items()})
+            if "active_plan_path" in changes:
+                data["active_plan_path"] = str(changes["active_plan_path"] or "")
+            data["updated_at"] = time.time()
+            atomic_write_json(self.state_path, data)
+            return data
+
+    def set_master(self, master: str) -> dict[str, Any]:
+        return self.update(active_master=master)
+
+    def set_mode(self, mode: str) -> dict[str, Any]:
+        return self.update(active_mode=mode)
+
+    def set_node_enabled(self, node_id: str, enabled: bool) -> dict[str, Any]:
+        return self.update(enabled_nodes={node_id: bool(enabled)})
+
+    def set_node_model(self, node_id: str, model: str) -> dict[str, Any]:
+        return self.update(selected_models={node_id: model})

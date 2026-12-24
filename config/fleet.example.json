@@ -1,0 +1,76 @@
+{
+  "version": 2,
+  "zerotier_subnet": "10.206.180.0/24",
+  "node_agent_port": 9100,
+  "ollama_port": 11434,
+  "default_models": [
+    "qwen2.5-coder:14b",
+    "qwen3:14b",
+    "gpt-oss:20b",
+    "gemma4:12b",
+    "devstral-small-2:24b"
+  ],
+  "active_master": "deepseek",
+  "nodes": [
+    {
+      "id": "lenovo-i9",
+      "name": "Lenovo_P14-i9",
+      "ip": "10.206.180.49",
+      "device_id": "136e24397d",
+      "agent_port": 9100,
+      "ollama_port": 11434,
+      "is_local": false,
+      "role": "worker",
+      "enabled": true,
+      "preferred_models": ["qwen2.5-coder:14b", "gpt-oss:20b"]
+    },
+    {
+      "id": "lenovo-i7",
+      "name": "Lenovo_P14-i7",
+      "ip": "10.206.180.162",
+      "device_id": "c656bb63a0",
+      "agent_port": 9100,
+      "ollama_port": 11434,
+      "is_local": false,
+      "role": "worker",
+      "enabled": true,
+      "preferred_models": ["qwen2.5-coder:14b", "qwen3:14b"]
+    },
+    {
+      "id": "asus-tuf",
+      "name": "ASUS-TUF",
+      "ip": "10.206.180.21",
+      "device_id": "151020986d",
+      "agent_port": 9100,
+      "ollama_port": 11434,
+      "is_local": true,
+      "role": "orchestrator+worker",
+      "enabled": true,
+      "preferred_models": ["gpt-oss:20b", "gemma4:12b"]
+    },
+    {
+      "id": "soham-p14",
+      "name": "Soham-LenovoP14",
+      "ip": "10.206.180.58",
+      "device_id": "7102267939",
+      "agent_port": 9100,
+      "ollama_port": 11434,
+      "is_local": false,
+      "role": "worker",
+      "enabled": false,
+      "preferred_models": ["qwen2.5-coder:14b"]
+    },
+    {
+      "id": "abdullah-p14s",
+      "name": "Abdullah-LenovoP14s",
+      "ip": "10.206.180.65",
+      "device_id": "c5e8b0d2bc",
+      "agent_port": 9100,
+      "ollama_port": 11434,
+      "is_local": false,
+      "role": "worker",
+      "enabled": false,
+      "preferred_models": ["qwen2.5-coder:14b"]
+    }
+  ]
+}

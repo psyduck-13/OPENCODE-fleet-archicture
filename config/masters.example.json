@@ -1,0 +1,38 @@
+{
+  "default_master": "deepseek",
+  "masters": {
+    "deepseek": {
+      "id": "deepseek",
+      "label": "DeepSeek DGX",
+      "provider": "deepseek-dgx-zt",
+      "model": "DeepSeek-V4.1-Flash-1214",
+      "base_url": "http://10.206.180.49:8888/v1",
+      "api_key": "local-zt",
+      "context_limit": 1048576,
+      "output_limit": 8192,
+      "cost_tier": "local-free"
+    },
+    "nemotron": {
+      "id": "nemotron",
+      "label": "NVIDIA Nemotron",
+      "provider": "nvidia",
+      "model": "nvidia/nemotron-3-ultra-550b-a55b",
+      "base_url": "https://integrate.api.nvidia.com/v1",
+      "api_key": "",
+      "context_limit": 131072,
+      "output_limit": 8192,
+      "cost_tier": "cloud-free"
+    },
+    "openai": {
+      "id": "openai",
+      "label": "OpenAI GPT",
+      "provider": "openai",
+      "model": "gpt-6.2-sol",
+      "base_url": "https://api.openai.com/v1",
+      "api_key": "",
+      "context_limit": 200000,
+      "output_limit": 16384,
+      "cost_tier": "cloud-paid"
+    }
+  }
+}

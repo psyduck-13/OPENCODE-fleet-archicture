@@ -1,0 +1,374 @@
+"""HTTP client for querying & controlling all 7 ZeroTier Ollama worker node agents."""
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+from pathlib import Path
+import selectors
+import shutil
+import sqlite3
+import subprocess
+import time
+import urllib.error
+import urllib.request
+from typing import Any
+
+from orchestrator.state import (
+    DEFAULT_STATE_DIR,
+    FleetStateStore,
+    load_fleet_config,
+    load_masters_config,
+    load_node_token,
+)
+
+
+def find_codex_binary() -> str:
+    found = shutil.which("codex")
+    if found:
+        return found
+    bundled = sorted(Path.home().glob(".vscode/extensions/openai.chatgpt-*/bin/*/codex"), reverse=True)
+    for c in bundled:
+        if c.is_file() and os.access(c, os.X_OK):
+            return str(c)
+    return "codex"
+
+
+def opencode_live_usage(provider_id: str, window_hours: int = 24) -> dict[str, Any]:
+    """Read-only live usage (requests, tokens, tok/s, active state) from OpenCode's SQLite DB."""
+    out: dict[str, Any] = {
+        "active": False,
+        "rate": None,
+        "total_requests": 0,
+        "total_tokens": 0,
+    }
+    db_path = Path.home() / ".local" / "share" / "opencode" / "opencode.db"
+    if not db_path.is_file():
+        return out
+    now_ms = int(time.time() * 1000)
+    since_ms = now_ms - int(window_hours * 3600 * 1000)
+    active_cutoff = now_ms - 180_000
+    target = provider_id.lower()
+    try:
+        with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.5) as db:
+            rows = db.execute(
+                "SELECT time_created, time_updated, data FROM session_message "
+                "WHERE type='assistant' AND time_created >= ? ORDER BY time_created DESC LIMIT 300",
+                (since_ms,),
+            ).fetchall()
+        for tc, tu, raw in rows:
+            if not raw:
+                continue
+            try:
+                d = json.loads(raw)
+            except Exception:
+                continue
+            pid = str((d.get("model") or {}).get("providerID", "")).lower()
+            if pid != target:
+                continue
+            out["total_requests"] += 1
+            toks = d.get("tokens") or {}
+            out["total_tokens"] += (
+                int(toks.get("input", 0) or 0)
+                + int(toks.get("output", 0) or 0)
+                + int(toks.get("reasoning", 0) or 0)
+                + int((toks.get("cache") or {}).get("read", 0) or 0)
+            )
+            tinfo = d.get("time") or {}
+            if not tinfo.get("completed") and not d.get("finish") and (tu or tc or 0) >= active_cutoff:
+                out["active"] = True
+            if out["rate"] is None and tinfo.get("firstToken"):
+                end_ms = tinfo.get("streamed") or tinfo.get("completed") or tu
+                gen_tok = int(toks.get("output", 0) or 0) + int(toks.get("reasoning", 0) or 0)
+                if end_ms and end_ms > tinfo["firstToken"] and gen_tok > 0:
+                    gen_s = (end_ms - tinfo["firstToken"]) / 1000.0
+                    if gen_s >= 0.05:
+                        out["rate"] = round(gen_tok / gen_s, 1)
+    except Exception:
+        pass
+    return out
+
+
+def codex_limits() -> dict[str, Any]:
+    """Query Codex app-server with unbuffered os.read() so it never deadlocks."""
+    codex_bin = find_codex_binary()
+    if not shutil.which(codex_bin) and not Path(codex_bin).is_file():
+        return {}
+    try:
+        with subprocess.Popen(
+            [codex_bin, "app-server"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            bufsize=0,
+        ) as child:
+            try:
+                buf = b""
+                deadline = time.monotonic() + 10
+                fd = child.stdout.fileno()
+
+                def rpc(msg_id: int) -> dict[str, Any] | None:
+                    nonlocal buf
+                    while True:
+                        if b"\n" not in buf:
+                            rem = max(0.0, deadline - time.monotonic())
+                            if rem <= 0:
+                                raise TimeoutError("codex timeout")
+                            sel = selectors.DefaultSelector()
+                            sel.register(fd, selectors.EVENT_READ)
+                            try:
+                                if not sel.select(rem):
+                                    raise TimeoutError("codex timeout")
+                                chunk = os.read(fd, 65536)
+                            finally:
+                                sel.unregister(fd)
+                                sel.close()
+                            if not chunk:
+                                raise EOFError("codex eof")
+                            buf += chunk
+                            continue
+                        line, buf = buf.split(b"\n", 1)
+                        reply = json.loads(line)
+                        if reply.get("id") == msg_id:
+                            return reply.get("result")
+
+                for msg in (
+                    {"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "fleet-v2", "title": "Fleet v2", "version": "2.0"}}},
+                    {"method": "initialized"},
+                ):
+                    child.stdin.write(json.dumps(msg).encode() + b"\n")
+                    child.stdin.flush()
+                rpc(1)
+                child.stdin.write(json.dumps({"id": 2, "method": "account/rateLimits/read", "params": {}}).encode() + b"\n")
+                child.stdin.flush()
+                res = rpc(2) or {}
+                rl = res.get("rateLimits") or {}
+                out: dict[str, Any] = {}
+                for k, label in (("primary", "5h"), ("secondary", "week")):
+                    w = rl.get(k) or {}
+                    used = w.get("usedPercent")
+                    if isinstance(used, (int, float)):
+                        out[f"{label}_used"] = max(0, min(100, used))
+                        out[f"{label}_avail"] = max(0, min(100, 100 - used))
+                return out
+            except Exception:
+                return {}
+            finally:
+                child.terminate()
+                try:
+                    child.wait(2)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+    except Exception:
+        return {}
+
+
+class FleetClient:
+    """Queries and controls all registered ZeroTier worker nodes via their node_agent HTTP API."""
+
+    def __init__(
+        self,
+        fleet_config_path: Path | None = None,
+        masters_config_path: Path | None = None,
+        state_store: FleetStateStore | None = None,
+        token: str | None = None,
+    ) -> None:
+        self.fleet_config_path = fleet_config_path
+        self.masters_config_path = masters_config_path
+        self.store = state_store or FleetStateStore(fleet_config_path=fleet_config_path)
+        self.token = token if token is not None else load_node_token(DEFAULT_STATE_DIR)
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def _agent_base(self, node: dict[str, Any]) -> str:
+        port = int(node.get("agent_port", 9100))
+        ip = "127.0.0.1" if node.get("is_local") else str(node.get("ip", "")).strip()
+        return f"http://{ip}:{port}" if ip else ""
+
+    def _http(self, url: str, method: str = "GET", payload: dict[str, Any] | None = None, timeout: float = 3.0) -> dict[str, Any]:
+        headers: dict[str, str] = {}
+        if self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
+        data = None
+        if payload is not None:
+            data = json.dumps(payload).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        with self._opener.open(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8", errors="replace"))
+
+    def get_active_master(self) -> dict[str, Any]:
+        state = self.store.read()
+        masters_cfg = load_masters_config(self.masters_config_path).get("masters", {})
+        mid = state.get("active_master", "deepseek")
+        info = dict(masters_cfg.get(mid) or {})
+        info["id"] = mid
+        info["live_usage"] = opencode_live_usage(info.get("provider", mid))
+        return info
+
+    def get_all_masters(self) -> list[dict[str, Any]]:
+        masters_cfg = load_masters_config(self.masters_config_path).get("masters", {})
+        out: list[dict[str, Any]] = []
+        for mid in ("deepseek", "nemotron", "openai"):
+            info = dict(masters_cfg.get(mid) or {"id": mid, "label": mid.title(), "provider": mid})
+            info["id"] = mid
+            info["live_usage"] = opencode_live_usage(info.get("provider", mid))
+            out.append(info)
+        return out
+
+    def probe_master(self, master_id: str, timeout: float = 5.0) -> dict[str, Any]:
+        """Lightweight HTTP connectivity + RTT latency probe for one Master endpoint."""
+        masters_cfg = load_masters_config(self.masters_config_path).get("masters", {})
+        info = masters_cfg.get(master_id) or {}
+        base_url = str(info.get("base_url") or "").rstrip("/")
+        if not base_url:
+            return {"ok": False, "error": f"No base_url configured for {master_id}"}
+        headers = {"Accept": "application/json"}
+        api_key = str(info.get("api_key") or "").strip()
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        req = urllib.request.Request(f"{base_url}/models", headers=headers, method="GET")
+        t0 = time.monotonic()
+        try:
+            with self._opener.open(req, timeout=timeout) as resp:
+                rtt = round((time.monotonic() - t0) * 1000, 1)
+                return {"ok": True, "http_status": resp.status, "rtt_ms": rtt, "message": f"OK (HTTP {resp.status} · {rtt} ms)"}
+        except urllib.error.HTTPError as exc:
+            rtt = round((time.monotonic() - t0) * 1000, 1)
+            if exc.code in (401, 403) and not api_key:
+                # Reachable cloud endpoint using OpenCode OAuth/stored key
+                return {"ok": True, "http_status": exc.code, "rtt_ms": rtt, "message": f"Reachable (auth via OpenCode · {rtt} ms)"}
+            return {"ok": False, "http_status": exc.code, "rtt_ms": rtt, "error": f"HTTP {exc.code} ({rtt} ms)"}
+        except Exception as exc:
+            return {"ok": False, "error": f"Unreachable ({type(exc).__name__})"}
+
+    def probe_node(self, node: dict[str, Any], enabled_map: dict[str, bool], timeout: float = 2.0) -> dict[str, Any]:
+        nid = node["id"]
+        ip = str(node.get("ip", "")).strip()
+        base = self._agent_base(node)
+        entry: dict[str, Any] = {
+            "id": nid,
+            "name": node.get("name", nid),
+            "ip": ip,
+            "device_id": node.get("device_id", ""),
+            "is_local": bool(node.get("is_local")),
+            "role": node.get("role", "worker"),
+            "agent_url": base,
+            "ollama_url": f"http://{'127.0.0.1' if node.get('is_local') else ip}:{int(node.get('ollama_port', 11434))}" if ip or node.get("is_local") else "",
+            "enabled_by_user": bool(enabled_map.get(nid, node.get("enabled", False))),
+            "online": False,
+            "agent_online": False,
+            "orchestrator_control_enabled": False,
+            "current_user": "",
+            "current_task": "",
+            "ollama_status": "offline",
+            "installed_models": [],
+            "loaded_models": [],
+            "metrics": {},
+            "error": "",
+        }
+        if not base:
+            entry["error"] = "No ZeroTier IP assigned"
+            return entry
+        try:
+            data = self._http(f"{base}/v1/status?peers=0", timeout=timeout)
+            ollama = data.get("ollama") or {}
+            claim = data.get("active_claim") or {}
+            entry.update({
+                "online": True,
+                "agent_online": True,
+                "orchestrator_control_enabled": bool(data.get("orchestrator_control_enabled", True)),
+                "current_user": claim.get("user", ""),
+                "current_task": claim.get("task", ""),
+                "ollama_status": ollama.get("service_state", "unknown"),
+                "installed_models": list(ollama.get("installed_models") or []),
+                "loaded_models": list(ollama.get("loaded_models") or []),
+                "metrics": data.get("metrics") or {},
+            })
+        except urllib.error.HTTPError as exc:
+            agent_err = "node_agent HTTP 401 (token mismatch — sync node.token)" if exc.code == 401 else f"node_agent HTTP {exc.code}"
+            entry["error"] = agent_err
+        except Exception as exc:
+            agent_err = f"node_agent {type(exc).__name__}"
+            entry["error"] = agent_err
+
+        if not entry["agent_online"] and entry["ollama_url"]:
+            # Fallback: try direct Ollama /api/tags + /api/ps so loaded model & Unload still work
+            try:
+                tags = self._http(f"{entry['ollama_url']}/api/tags", timeout=1.5)
+                entry["online"] = True
+                entry["ollama_status"] = "active"
+                entry["installed_models"] = [m.get("name", "") for m in tags.get("models", []) if m.get("name")]
+                try:
+                    ps = self._http(f"{entry['ollama_url']}/api/ps", timeout=1.5)
+                    entry["loaded_models"] = [m.get("name", "") for m in ps.get("models", []) if m.get("name")]
+                except Exception:
+                    pass
+                entry["error"] = f"{entry['error']} (direct Ollama reachable)"
+            except Exception:
+                pass
+        return entry
+
+    def get_all_nodes(self, timeout: float = 2.0) -> list[dict[str, Any]]:
+        cfg = load_fleet_config(self.fleet_config_path)
+        nodes = cfg.get("nodes", [])
+        enabled_map = self.store.read().get("enabled_nodes", {})
+        if not nodes:
+            return []
+        with ThreadPoolExecutor(max_workers=min(8, len(nodes))) as pool:
+            return list(pool.map(lambda n: self.probe_node(n, enabled_map, timeout), nodes))
+
+    def find_node(self, node_id: str) -> dict[str, Any] | None:
+        for n in load_fleet_config(self.fleet_config_path).get("nodes", []):
+            if n.get("id") == node_id or n.get("name") == node_id:
+                return n
+        return None
+
+    def node_action(self, node_id: str, action: str, model: str | None = None, user: str = "orchestrator", task: str = "") -> dict[str, Any]:
+        node = self.find_node(node_id)
+        if not node:
+            return {"ok": False, "error": f"Unknown node: {node_id}"}
+        base = self._agent_base(node)
+        if not base:
+            return {"ok": False, "error": f"Node {node_id} has no ZeroTier IP configured"}
+        try:
+            if action == "start":
+                return self._http(f"{base}/v1/ollama/start", "POST", {"model": model} if model else {}, timeout=120.0)
+            if action == "stop":
+                return self._http(f"{base}/v1/ollama/stop", "POST", {}, timeout=30.0)
+            if action == "switch_model":
+                if not model:
+                    return {"ok": False, "error": "model is required for switch_model"}
+                try:
+                    res = self._http(f"{base}/v1/ollama/model", "POST", {"model": model}, timeout=120.0)
+                except Exception:
+                    # Direct Ollama fallback when node_agent isn't running yet
+                    ip = "127.0.0.1" if node.get("is_local") else str(node.get("ip", "")).strip()
+                    ollama_url = f"http://{ip}:{int(node.get('ollama_port', 11434))}"
+                    res = self._http(f"{ollama_url}/api/generate", "POST", {"model": model, "prompt": "", "keep_alive": "15m", "stream": False}, timeout=120.0)
+                    res = {"ok": True, "message": f"Loaded {model} (direct Ollama)"}
+                if res.get("ok"):
+                    self.store.set_node_model(node["id"], model)
+                return res
+            if action == "unload_model":
+                try:
+                    return self._http(f"{base}/v1/ollama/unload", "POST", {"model": model} if model else {}, timeout=30.0)
+                except Exception:
+                    if not model:
+                        return {"ok": False, "error": "model name required for direct Ollama unload"}
+                    ip = "127.0.0.1" if node.get("is_local") else str(node.get("ip", "")).strip()
+                    ollama_url = f"http://{ip}:{int(node.get('ollama_port', 11434))}"
+                    self._http(f"{ollama_url}/api/generate", "POST", {"model": model, "prompt": "", "keep_alive": 0, "stream": False}, timeout=30.0)
+                    return {"ok": True, "message": f"Unloaded {model} (direct Ollama)"}
+            if action == "claim":
+                return self._http(f"{base}/v1/claim", "POST", {"user": user, "task": task}, timeout=5.0)
+            if action == "release":
+                return self._http(f"{base}/v1/release", "POST", {}, timeout=5.0)
+            return {"ok": False, "error": f"Unsupported action: {action}"}
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode("utf-8", errors="replace")
+            try:
+                return json.loads(body)
+            except Exception:
+                return {"ok": False, "error": f"HTTP {exc.code}: {body[:200]}"}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
