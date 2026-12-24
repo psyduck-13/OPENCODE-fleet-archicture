@@ -35,15 +35,31 @@ def detect_installed_mode() -> str:
 
 
 def _make_icon(color_hex: str) -> G.QIcon:
-    pix = G.QPixmap(32, 32)
+    pix = G.QPixmap(64, 64)
     pix.fill(C.Qt.transparent)
     p = G.QPainter(pix)
     p.setRenderHint(G.QPainter.Antialiasing)
-    p.setBrush(G.QColor(color_hex))
-    p.setPen(C.Qt.NoPen)
-    p.drawEllipse(3, 3, 26, 26)
+    # Sleek rounded dark badge with accent border
     p.setBrush(G.QColor("#0E141B"))
-    p.drawEllipse(10, 10, 12, 12)
+    p.setPen(G.QPen(G.QColor(color_hex), 4))
+    p.drawRoundedRect(4, 4, 56, 56, 14, 14)
+    # Status node dot (top-right corner)
+    p.setPen(C.Qt.NoPen)
+    p.setBrush(G.QColor(color_hex))
+    p.drawEllipse(46, 10, 9, 9)
+    # Two-line crisp label: "Fleet" / "Control"
+    p.setPen(G.QColor("#F8FAFC"))
+    f1 = p.font()
+    f1.setPixelSize(16)
+    f1.setBold(True)
+    p.setFont(f1)
+    p.drawText(C.QRectF(4, 14, 56, 20), C.Qt.AlignCenter, "Fleet")
+    p.setPen(G.QColor(color_hex))
+    f2 = p.font()
+    f2.setPixelSize(12)
+    f2.setBold(True)
+    p.setFont(f2)
+    p.drawText(C.QRectF(4, 33, 56, 18), C.Qt.AlignCenter, "Control")
     p.end()
     return G.QIcon(pix)
 
@@ -85,8 +101,8 @@ def main() -> int:
     accent = "#38BDF8" if mode in ("orchestrator", "both") else "#22C55E"
     tray = W.QSystemTrayIcon(_make_icon(accent), app)
     tray.setToolTip(
-        "Fleet v2 (Orchestrator + Node)" if mode == "both"
-        else ("Fleet v2 Orchestrator" if mode == "orchestrator" else "Fleet v2 Node Monitor")
+        "Fleet-Control (Orchestrator + Node)" if mode == "both"
+        else ("Fleet-Control (Orchestrator)" if mode == "orchestrator" else "Fleet-Control (Node)")
     )
 
     menu = W.QMenu()
