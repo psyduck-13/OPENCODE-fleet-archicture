@@ -35,31 +35,25 @@ def detect_installed_mode() -> str:
 
 
 def _make_icon(color_hex: str) -> G.QIcon:
-    pix = G.QPixmap(64, 64)
+    pix = G.QPixmap(160, 48)
     pix.fill(C.Qt.transparent)
     p = G.QPainter(pix)
     p.setRenderHint(G.QPainter.Antialiasing)
-    # Sleek rounded dark badge with accent border
+    # Wide rectangular dark badge with accent border
     p.setBrush(G.QColor("#0E141B"))
     p.setPen(G.QPen(G.QColor(color_hex), 4))
-    p.drawRoundedRect(4, 4, 56, 56, 14, 14)
-    # Status node dot (top-right corner)
+    p.drawRoundedRect(3, 3, 154, 42, 12, 12)
+    # Status node dot on the left
     p.setPen(C.Qt.NoPen)
     p.setBrush(G.QColor(color_hex))
-    p.drawEllipse(46, 10, 9, 9)
-    # Two-line crisp label: "Fleet" / "Control"
+    p.drawEllipse(13, 17, 14, 14)
+    # Large crisp single-line label: "Fleet-Control"
     p.setPen(G.QColor("#F8FAFC"))
-    f1 = p.font()
-    f1.setPixelSize(16)
-    f1.setBold(True)
-    p.setFont(f1)
-    p.drawText(C.QRectF(4, 14, 56, 20), C.Qt.AlignCenter, "Fleet")
-    p.setPen(G.QColor(color_hex))
-    f2 = p.font()
-    f2.setPixelSize(12)
-    f2.setBold(True)
-    p.setFont(f2)
-    p.drawText(C.QRectF(4, 33, 56, 18), C.Qt.AlignCenter, "Control")
+    f = p.font()
+    f.setPixelSize(20)
+    f.setBold(True)
+    p.setFont(f)
+    p.drawText(C.QRectF(30, 3, 124, 42), C.Qt.AlignCenter, "Fleet-Control")
     p.end()
     return G.QIcon(pix)
 

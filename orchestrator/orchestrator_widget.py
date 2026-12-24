@@ -580,22 +580,19 @@ class OrchestratorWidget(W.QWidget):
     def _setup_tray(self) -> W.QSystemTrayIcon | None:
         if not W.QSystemTrayIcon.isSystemTrayAvailable():
             return None
-        pix = G.QPixmap(64, 64)
+        pix = G.QPixmap(160, 48)
         pix.fill(C.Qt.transparent)
         p = G.QPainter(pix)
         p.setRenderHint(G.QPainter.Antialiasing)
         p.setBrush(G.QColor("#0E141B"))
         p.setPen(G.QPen(G.QColor("#38BDF8"), 4))
-        p.drawRoundedRect(4, 4, 56, 56, 14, 14)
+        p.drawRoundedRect(3, 3, 154, 42, 12, 12)
         p.setPen(C.Qt.NoPen)
         p.setBrush(G.QColor("#38BDF8"))
-        p.drawEllipse(46, 10, 9, 9)
+        p.drawEllipse(13, 17, 14, 14)
         p.setPen(G.QColor("#F8FAFC"))
-        f1 = p.font(); f1.setPixelSize(16); f1.setBold(True); p.setFont(f1)
-        p.drawText(C.QRectF(4, 14, 56, 20), C.Qt.AlignCenter, "Fleet")
-        p.setPen(G.QColor("#38BDF8"))
-        f2 = p.font(); f2.setPixelSize(12); f2.setBold(True); p.setFont(f2)
-        p.drawText(C.QRectF(4, 33, 56, 18), C.Qt.AlignCenter, "Control")
+        f = p.font(); f.setPixelSize(20); f.setBold(True); p.setFont(f)
+        p.drawText(C.QRectF(30, 3, 124, 42), C.Qt.AlignCenter, "Fleet-Control")
         p.end()
 
         tray = W.QSystemTrayIcon(G.QIcon(pix), self)
