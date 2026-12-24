@@ -270,12 +270,12 @@ class NodeController:
     def ollama_service_state(self) -> str:
         if self.dry_run_systemctl:
             return "active"
-        rc, out, _ = _run_cmd(["systemctl", "is-active", "ollama.service"], timeout=2.5)
-        if out in ("active", "inactive", "activating", "deactivating", "failed"):
-            return out
-        # Fallback if Ollama was started manually instead of systemd
+        # Trust live HTTP reachability first so manually started `ollama serve` or user units show RUNNING
         if self._ollama_get("/api/tags", timeout=1.0) is not None:
             return "active"
+        rc, out, _ = _run_cmd(["systemctl", "is-active", "ollama.service"], timeout=2.5)
+        if out in ("active", "activating", "deactivating", "failed"):
+            return out
         return "inactive" if rc != 0 else "unknown"
 
     def ollama_models(self) -> tuple[list[str], list[str]]:
