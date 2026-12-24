@@ -30,6 +30,7 @@ if str(ROOT) not in sys.path:
 
 from orchestrator.fleet_client import FleetClient, codex_limits, opencode_active_context
 from orchestrator.state import FleetStateStore, load_json_safe
+from orchestrator.topology_graph import TopologyGraphWidget
 
 ORCH_STYLE = """
 QWidget { color: #E2E8F0; font-family: Ubuntu Sans, Sans-Serif; font-size: 12px; }
@@ -430,11 +431,15 @@ class OrchestratorWidget(W.QWidget):
         self._node_rows: dict[str, NodeRowWidget] = {}
         self._last_codex_at = 0.0
         self._codex_cache: dict[str, Any] = {}
+        self._show_offline = False
+        self._graph_expanded = False
+        self._base_width = 420
+        self._expanded_width = 838
 
         self.setWindowTitle("OpenCode Fleet v2 — Orchestrator")
         self.setWindowFlags(C.Qt.FramelessWindowHint | C.Qt.WindowStaysOnTopHint | C.Qt.Window)
         self.setAttribute(C.Qt.WA_TranslucentBackground, True)
-        self.setFixedWidth(420)
+        self.setFixedWidth(self._base_width)
         self.setStyleSheet(ORCH_STYLE)
         self._tray = self._setup_tray() if show_tray else None
 
@@ -444,9 +449,21 @@ class OrchestratorWidget(W.QWidget):
         surface.setObjectName("surface")
         outer.addWidget(surface)
 
-        layout = W.QVBoxLayout(surface)
-        layout.setContentsMargins(12, 10, 12, 12)
+        main_row = W.QHBoxLayout(surface)
+        main_row.setContentsMargins(12, 10, 12, 12)
+        main_row.setSpacing(10)
+
+        left_container = W.QWidget()
+        left_container.setFixedWidth(384)
+        layout = W.QVBoxLayout(left_container)
+        layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(8)
+        main_row.addWidget(left_container)
+
+        # Sliding Right-Side Graphical Topology Panel
+        self.topology_graph = TopologyGraphWidget()
+        self.topology_graph.hide()
+        main_row.addWidget(self.topology_graph, 1)
 
         # Header
         header = W.QHBoxLayout()
@@ -457,6 +474,13 @@ class OrchestratorWidget(W.QWidget):
         self.mode_badge.setStyleSheet("background: #1E3A8A; color: #BFDBFE; border-radius: 5px; padding: 2px 7px; font-size: 10px; font-weight: 700;")
         header.addWidget(self.mode_badge)
         header.addStretch(1)
+        self.graph_btn = W.QPushButton("Graph ▸")
+        self.graph_btn.setCheckable(True)
+        self.graph_btn.setChecked(False)
+        self.graph_btn.setToolTip("Expand/collapse live graphical topology viewer on the right")
+        self.graph_btn.setStyleSheet("background: #1E293B; border: 1px solid #334155; color: #CBD5E1; border-radius: 5px; font-size: 9.5px; font-weight: 700; padding: 2px 7px;")
+        self.graph_btn.clicked.connect(self._on_toggle_graph)
+        header.addWidget(self.graph_btn)
         self.pin_btn = W.QPushButton("Top")
         self.pin_btn.setObjectName("headerBtn")
         self.pin_btn.setCheckable(True)
@@ -567,6 +591,25 @@ class OrchestratorWidget(W.QWidget):
         self.nodes_box.setSpacing(5)
         layout.addLayout(self.nodes_box)
 
+        # Collapsible Offline Nodes dropdown toggle
+        self.offline_toggle_btn = W.QPushButton("Offline Nodes (0)  ▸")
+        self.offline_toggle_btn.setCheckable(True)
+        self.offline_toggle_btn.setChecked(False)
+        self.offline_toggle_btn.setStyleSheet(
+            "QPushButton { background: #121923; border: 1px solid #243345; border-radius: 6px; "
+            "color: #94A3B8; font-size: 10.5px; font-weight: 700; padding: 4px 8px; text-align: left; }"
+            "QPushButton:hover { background: #182230; color: #E2E8F0; border-color: #3B82F6; }"
+        )
+        self.offline_toggle_btn.clicked.connect(self._on_toggle_offline)
+        layout.addWidget(self.offline_toggle_btn)
+
+        self.offline_container = W.QWidget()
+        self.offline_box = W.QVBoxLayout(self.offline_container)
+        self.offline_box.setContentsMargins(0, 0, 0, 0)
+        self.offline_box.setSpacing(5)
+        self.offline_container.hide()
+        layout.addWidget(self.offline_container)
+
         self._snapshot_ready.connect(self.apply_snapshot)
         self._feedback_ready.connect(self._show_feedback)
         self._probe_result_ready.connect(self._show_probe_popup)
@@ -613,6 +656,44 @@ class OrchestratorWidget(W.QWidget):
         tray.activated.connect(lambda reason: (self.hide() if self.isVisible() else (self.showNormal(), self.raise_(), self.activateWindow())) if reason == W.QSystemTrayIcon.Trigger else None)
         tray.show()
         return tray
+
+    def _on_toggle_offline(self) -> None:
+        self._show_offline = self.offline_toggle_btn.isChecked()
+        self.offline_container.setVisible(self._show_offline)
+        count = self.offline_box.count()
+        arrow = "▾" if self._show_offline else "▸"
+        self.offline_toggle_btn.setText(f"Offline Nodes ({count})  {arrow}")
+        self.adjustSize()
+
+    def _on_toggle_graph(self) -> None:
+        expand = self.graph_btn.isChecked()
+        self._graph_expanded = expand
+        self.graph_btn.setText("Graph ◂" if expand else "Graph ▸")
+        self.graph_btn.setStyleSheet(
+            "background: #1E3A5F; border: 1px solid #3B82F6; color: #BFDBFE; border-radius: 5px; font-size: 9.5px; font-weight: 700; padding: 2px 7px;"
+            if expand else
+            "background: #1E293B; border: 1px solid #334155; color: #CBD5E1; border-radius: 5px; font-size: 9.5px; font-weight: 700; padding: 2px 7px;"
+        )
+        start_w = self.width()
+        end_w = self._expanded_width if expand else self._base_width
+        if expand:
+            self.topology_graph.show()
+        anim = C.QVariantAnimation(self)
+        anim.setDuration(220)
+        anim.setStartValue(start_w)
+        anim.setEndValue(end_w)
+        anim.setEasingCurve(C.QEasingCurve.OutCubic)
+        anim.valueChanged.connect(lambda v: self.setFixedWidth(int(v)))
+
+        def _done():
+            if not expand:
+                self.topology_graph.hide()
+            self.setFixedWidth(end_w)
+            self.adjustSize()
+
+        anim.finished.connect(_done)
+        self._graph_anim = anim
+        anim.start()
 
     def _style_pin_btn(self, on_top: bool) -> None:
         if on_top:
@@ -882,17 +963,51 @@ class OrchestratorWidget(W.QWidget):
 
         nodes.sort(key=_sort_key)
 
-        for idx, n in enumerate(nodes):
+        online_nodes = [n for n in nodes if n.get("online")]
+        offline_nodes = [n for n in nodes if not n.get("online")]
+
+        for idx, n in enumerate(online_nodes):
             nid = n["id"]
             if nid not in self._node_rows:
                 row = NodeRowWidget(nid, self)
                 self._node_rows[nid] = row
-                self.nodes_box.addWidget(row)
             row = self._node_rows[nid]
             row.update_data(n)
-            # Reorder row dynamically so involved nodes stay on top, then online, then offline
-            if self.nodes_box.indexOf(row) != idx:
+            if row.parentWidget() is self.offline_container:
+                self.offline_box.removeWidget(row)
                 self.nodes_box.insertWidget(idx, row)
+                row.show()
+            elif self.nodes_box.indexOf(row) != idx:
+                self.nodes_box.insertWidget(idx, row)
+                row.show()
+
+        for idx, n in enumerate(offline_nodes):
+            nid = n["id"]
+            if nid not in self._node_rows:
+                row = NodeRowWidget(nid, self)
+                self._node_rows[nid] = row
+            row = self._node_rows[nid]
+            row.update_data(n)
+            if row.parentWidget() is not self.offline_container:
+                self.nodes_box.removeWidget(row)
+                self.offline_box.insertWidget(idx, row)
+                row.show()
+            elif self.offline_box.indexOf(row) != idx:
+                self.offline_box.insertWidget(idx, row)
+                row.show()
+
+        arrow = "▾" if self._show_offline else "▸"
+        self.offline_toggle_btn.setText(f"Offline Nodes ({len(offline_nodes)})  {arrow}")
+        self.offline_toggle_btn.setVisible(bool(offline_nodes))
+        self.offline_container.setVisible(self._show_offline and bool(offline_nodes))
+
+        # Feed live state into the sliding graphical topology viewer
+        self.topology_graph.update_state(
+            active_master=mid,
+            active_mode=mode,
+            all_masters=snap.get("all_masters") or [master],
+            nodes=nodes,
+        )
 
         self.adjustSize()
 
