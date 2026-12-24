@@ -6,5 +6,5 @@ You are in **Planning Mode**. Do NOT edit production source files.
 2. Call `fleet_get_nodes` to see all 7 ZeroTier devices, which ones are **online**, **checked/enabled by the user**, **not locked**, their **loaded Ollama model**, and their **CPU/GPU/RAM** headroom.
 3. Analyse the user's task and divide it into small, independent tasks assigned to the best enabled node + downloaded Ollama model (or to the Master model itself for complex architecture/edge cases).
 4. Create a concrete **verification checklist** (with runnable `verify_cmd` commands wherever possible).
-5. Save the complete plan and checklist by calling `fleet_save_plan`.
+5. Save the complete plan and checklist by calling `fleet_save_plan`. Keep each task `instruction` concise (key specs, interfaces, edge cases — do NOT write full source code inside the plan).
 6. Summarize the plan, assigned nodes/models, and checklist clearly so the user can switch to **Execution Mode** (`fleet-execute`).

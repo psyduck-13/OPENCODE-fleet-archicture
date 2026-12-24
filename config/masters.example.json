@@ -9,7 +9,7 @@
       "base_url": "http://10.206.180.49:8888/v1",
       "api_key": "local-zt",
       "context_limit": 1048576,
-      "output_limit": 8192,
+      "output_limit": 32768,
       "cost_tier": "local-free"
     },
     "nemotron": {
