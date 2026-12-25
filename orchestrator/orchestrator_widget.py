@@ -434,7 +434,7 @@ class OrchestratorWidget(W.QWidget):
         self._show_offline = False
         self._graph_expanded = False
         self._base_width = 420
-        self._expanded_width = 838
+        self._expanded_width = 708
 
         self.setWindowTitle("OpenCode Fleet v2 — Orchestrator")
         self.setWindowFlags(C.Qt.FramelessWindowHint | C.Qt.WindowStaysOnTopHint | C.Qt.Window)
