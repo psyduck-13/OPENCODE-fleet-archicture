@@ -290,7 +290,7 @@ class TopologyGraphWidget(W.QFrame):
                 c2,
                 end,
                 col,
-                highlighted=enabled and not locked and ollama_up,
+                highlighted=online and enabled and not locked,
                 streaming=busy,
                 online=online and enabled and not locked,
             )
@@ -345,7 +345,7 @@ class TopologyGraphWidget(W.QFrame):
                 sub, accent = "ON-(idle)", "#38BDF8"
             else:
                 sub, accent = "ON-(invoked)", "#64748B"
-            self._draw_box(p, rect, name, sub, accent, highlighted=online and enabled and not locked and bool(loaded), offline=not online)
+            self._draw_box(p, rect, name, sub, accent, highlighted=online and enabled and not locked, offline=not online)
 
         # Compact legend
         lf = p.font()
