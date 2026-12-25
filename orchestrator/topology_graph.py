@@ -36,9 +36,12 @@ NODE_COLORS = {
     "soham-p14": "#A78BFA",
     "abdullah-p14s": "#EC4899",
 }
-UNIFORM_LINK_HEX = "#60A5FA"
-UNIFORM_BOX_BORDER = "#475569"
-UNIFORM_ACTIVE_BORDER = "#60A5FA"
+NODE_LINK_HEX = "#60A5FA"
+NODE_BOX_BORDER = "#475569"
+NODE_ACTIVE_BORDER = "#60A5FA"
+MASTER_LINK_HEX = "#39FF14"
+MASTER_BOX_BORDER = "#2F6F31"
+MASTER_ACTIVE_BORDER = "#39FF14"
 
 
 def _node_rank(node: dict[str, Any]) -> tuple[int, str]:
@@ -108,10 +111,11 @@ class TopologyGraphWidget(W.QFrame):
         highlighted: bool,
         streaming: bool,
         online: bool,
+        link_hex: str = NODE_LINK_HEX,
     ) -> None:
         path = G.QPainterPath(start)
         path.cubicTo(c1, c2, end)
-        base_col = G.QColor(UNIFORM_LINK_HEX)
+        base_col = G.QColor(link_hex)
         part_col = G.QColor(particle_color_hex)
 
         if not online:
@@ -161,9 +165,12 @@ class TopologyGraphWidget(W.QFrame):
         dot_hex: str,
         highlighted: bool,
         offline: bool = False,
+        is_master: bool = False,
     ) -> None:
-        bg = G.QColor("#162232" if highlighted else ("#12151C" if offline else "#111A26"))
-        border = G.QColor(UNIFORM_ACTIVE_BORDER if highlighted else ("#2B2026" if offline else UNIFORM_BOX_BORDER))
+        bg = G.QColor(("#13281A" if is_master else "#162232") if highlighted else ("#12151C" if offline else "#111A26"))
+        active_b = MASTER_ACTIVE_BORDER if is_master else NODE_ACTIVE_BORDER
+        idle_b = MASTER_BOX_BORDER if is_master else NODE_BOX_BORDER
+        border = G.QColor(active_b if highlighted else ("#2B2026" if offline else idle_b))
         p.setBrush(bg)
         p.setPen(G.QPen(border, 1.6 if highlighted else 1.0))
         p.drawRoundedRect(rect, 7, 7)
@@ -258,7 +265,11 @@ class TopologyGraphWidget(W.QFrame):
                 end = top_anchors[mid]
                 c1 = C.QPointF(rail_left_x, start.y())
                 c2 = C.QPointF(rail_left_x, end.y() - 18.0)
-            self._draw_bezier_link(p, start, c1, c2, end, accent, highlighted=is_sel, streaming=is_streaming, online=True)
+            self._draw_bezier_link(
+                p, start, c1, c2, end, accent,
+                highlighted=is_sel, streaming=is_streaming, online=True,
+                link_hex=MASTER_LINK_HEX,
+            )
 
         # Draw OpenCode BOTTOM -> NODE curves (alternating left/right side rails)
         for idx, (node, rect) in enumerate(node_rects):
@@ -293,13 +304,14 @@ class TopologyGraphWidget(W.QFrame):
                 highlighted=online and enabled and not locked,
                 streaming=busy,
                 online=online and enabled and not locked,
+                link_hex=NODE_LINK_HEX,
             )
 
-        # Draw Master boxes
+        # Draw Master boxes (neon green border/glow, unique dot color)
         for mid, label, accent, side, rect, is_sel in master_rects:
             live = self._masters_live.get(mid) or {}
             sub = f"{live['rate']:.0f} tok/s" if live.get("rate") else ("active" if is_sel else "standby")
-            self._draw_box(p, rect, label, sub, accent, highlighted=is_sel, offline=False)
+            self._draw_box(p, rect, label, sub, accent, highlighted=is_sel, offline=False, is_master=True)
 
         # Draw central OpenCode hub
         mode_colors = {"PLAN": "#3B82F6", "EXECUTE": "#22C55E", "ANALYZE": "#A78BFA"}
