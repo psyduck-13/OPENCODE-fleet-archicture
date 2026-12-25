@@ -2,10 +2,13 @@
 from __future__ import annotations
 
 from pathlib import Path
+import threading
 import time
 from typing import Any
 
 from orchestrator.state import atomic_write_json, load_json_safe
+
+_PLAN_LOCK = threading.Lock()
 
 
 class PlanStore:
@@ -78,32 +81,34 @@ class PlanStore:
         return load_json_safe(self.plan_path, {})
 
     def update_task(self, task_id: str, **updates: Any) -> dict[str, Any]:
-        plan = self.load_plan()
-        if not plan:
-            raise FileNotFoundError(f"No active plan at {self.plan_path}")
-        for t in plan.get("tasks", []):
-            if t.get("id") == task_id:
-                t.update(updates)
-                break
-        plan["updated_at"] = time.time()
-        all_done = all(t.get("status") in ("passed", "escalated_to_master") for t in plan.get("tasks", []))
-        if all_done and plan.get("tasks"):
-            plan["status"] = "executed"
-        atomic_write_json(self.plan_path, plan)
-        return plan
+        with _PLAN_LOCK:
+            plan = self.load_plan()
+            if not plan:
+                raise FileNotFoundError(f"No active plan at {self.plan_path}")
+            for t in plan.get("tasks", []):
+                if t.get("id") == task_id:
+                    t.update(updates)
+                    break
+            plan["updated_at"] = time.time()
+            all_done = all(t.get("status") in ("passed", "escalated_to_master") for t in plan.get("tasks", []))
+            if all_done and plan.get("tasks"):
+                plan["status"] = "executed"
+            atomic_write_json(self.plan_path, plan)
+            return plan
 
     def update_checklist_item(self, check_id: str, status: str, evidence: str = "") -> dict[str, Any]:
-        plan = self.load_plan()
-        if not plan:
-            raise FileNotFoundError(f"No active plan at {self.plan_path}")
-        for c in plan.get("checklist", []):
-            if c.get("id") == check_id:
-                c["status"] = status
-                c["evidence"] = evidence[:800]
-                break
-        plan["updated_at"] = time.time()
-        checks = plan.get("checklist", [])
-        if checks and all(c.get("status") == "passed" for c in checks):
-            plan["status"] = "verified"
-        atomic_write_json(self.plan_path, plan)
-        return plan
+        with _PLAN_LOCK:
+            plan = self.load_plan()
+            if not plan:
+                raise FileNotFoundError(f"No active plan at {self.plan_path}")
+            for c in plan.get("checklist", []):
+                if c.get("id") == check_id:
+                    c["status"] = status
+                    c["evidence"] = evidence[:800]
+                    break
+            plan["updated_at"] = time.time()
+            checks = plan.get("checklist", [])
+            if checks and all(c.get("status") == "passed" for c in checks):
+                plan["status"] = "verified"
+            atomic_write_json(self.plan_path, plan)
+            return plan

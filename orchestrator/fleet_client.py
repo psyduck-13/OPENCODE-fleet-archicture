@@ -18,6 +18,7 @@ from orchestrator.state import (
     DEFAULT_STATE_DIR,
     FleetStateStore,
     load_fleet_config,
+    load_json_safe,
     load_masters_config,
     load_node_token,
 )
@@ -104,7 +105,9 @@ def opencode_active_context() -> dict[str, str]:
                 agent = str(d.get("agent") or "").lower()
                 if agent:
                     out["agent"] = agent
-                    if "plan" in agent:
+                    if "fast" in agent:
+                        out["mode"] = "auto-plan"
+                    elif "plan" in agent:
                         out["mode"] = "plan"
                     elif "exec" in agent:
                         out["mode"] = "execute"
@@ -389,8 +392,19 @@ class FleetClient:
         enabled_map = self.store.read().get("enabled_nodes", {})
         if not nodes:
             return []
+        stats_path = Path.home() / ".config" / "fleet-v2" / "node_stats.json"
+        node_stats = load_json_safe(stats_path, {}) if stats_path.is_file() else {}
+        if not isinstance(node_stats, dict):
+            node_stats = {}
         with ThreadPoolExecutor(max_workers=min(8, len(nodes))) as pool:
-            return list(pool.map(lambda n: self.probe_node(n, enabled_map, timeout), nodes))
+            results = list(pool.map(lambda n: self.probe_node(n, enabled_map, timeout), nodes))
+        for entry in results:
+            st = node_stats.get(str(entry.get("id") or ""))
+            if isinstance(st, dict) and st.get("tok_s"):
+                entry["tok_s"] = float(st["tok_s"])
+                entry["tok_s_at"] = float(st.get("updated_at") or 0.0)
+                entry["tok_s_model"] = str(st.get("model") or "")
+        return results
 
     def find_node(self, node_id: str) -> dict[str, Any] | None:
         for n in load_fleet_config(self.fleet_config_path).get("nodes", []):

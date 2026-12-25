@@ -12,11 +12,39 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+import threading
 import time
 import urllib.request
 from typing import Any, Callable
 
 from orchestrator.fleet_client import FleetClient
+from orchestrator.state import atomic_write_json, load_json_safe
+
+_NODE_STATS_LOCK = threading.Lock()
+_NODE_STATS_PATH = Path.home() / ".config" / "fleet-v2" / "node_stats.json"
+_ABORT_FLAG_PATH = Path.home() / ".config" / "fleet-v2" / "abort.flag"
+
+
+def _record_node_tok_s(node_id: str, model: str, completion_tokens: int, elapsed_s: float) -> float:
+    tok_s = round(completion_tokens / max(0.05, elapsed_s), 1)
+    if not node_id or tok_s <= 0:
+        return tok_s
+    with _NODE_STATS_LOCK:
+        data = load_json_safe(_NODE_STATS_PATH, {})
+        if not isinstance(data, dict):
+            data = {}
+        data[node_id] = {
+            "tok_s": tok_s,
+            "completion_tokens": int(completion_tokens),
+            "elapsed_s": round(elapsed_s, 2),
+            "model": model,
+            "updated_at": time.time(),
+        }
+        try:
+            atomic_write_json(_NODE_STATS_PATH, data)
+        except Exception:
+            pass
+    return tok_s
 
 
 def _validate_rel_path(raw: str, workspace: Path) -> str:
@@ -133,10 +161,19 @@ class FleetExecutor:
             headers={"Content-Type": "application/json", "Authorization": "Bearer ollama"},
             method="POST",
         )
+        t0 = time.monotonic()
         with self._opener.open(req, timeout=timeout) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        elapsed = max(0.05, time.monotonic() - t0)
         choices = data.get("choices") or []
-        return str((choices[0].get("message") or {}).get("content", "")) if choices else ""
+        content = str((choices[0].get("message") or {}).get("content", "")) if choices else ""
+        usage = data.get("usage") or {}
+        comp_toks = int(usage.get("completion_tokens") or 0)
+        if comp_toks <= 0 and content:
+            comp_toks = max(1, int(len(content) / 4))
+        if comp_toks > 0:
+            _record_node_tok_s(str(node.get("id") or ""), model, comp_toks, elapsed)
+        return content
 
     def eligible_nodes(self) -> list[dict[str, Any]]:
         nodes = self.client.get_all_nodes()
@@ -235,6 +272,13 @@ class FleetExecutor:
         total_attempts = max(1, min(6, max_retries + 1))
 
         for attempt in range(total_attempts):
+            if _ABORT_FLAG_PATH.is_file():
+                return {
+                    "status": "aborted",
+                    "task_id": task_id,
+                    "attempts": history,
+                    "reason": "Workflow terminated from Orchestrator UI.",
+                }
             node, model = candidates[min(attempt, len(candidates) - 1)]
             # Claim node live so its widget shows who is using it
             if node.get("agent_online"):

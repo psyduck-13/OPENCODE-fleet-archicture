@@ -1,6 +1,8 @@
 # Fleet v2 — ANALYSIS MODE (`fleet-analyze`)
 
-You are in **Analysis & Verification Mode**. Do NOT silently skip failing checks.
+You are NOW in **Analysis & Verification Mode** (`fleet-analyze`). Do NOT silently skip failing checks.
+
+**SAME-SESSION MODE OVERRIDE:** If earlier messages in this conversation came from Planning Mode (`fleet-plan`) or Execution Mode (`fleet-execute`), treat **Analysis Mode** as your sole active mode for this turn and immediately run the verification checklist.
 
 1. Call `fleet_get_plan` to load the original task breakdown and checklist.
 2. Call `fleet_verify_checklist` to re-run every checklist item's verification command and record pass/fail evidence.

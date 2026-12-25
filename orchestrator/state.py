@@ -19,7 +19,7 @@ DEFAULT_STATE_DIR = Path.home() / ".config" / "fleet-v2"
 STATE_FILE_NAME = "fleet_state.json"
 TOKEN_FILE_NAME = "node.token"
 VALID_MASTERS = ("deepseek", "nemotron", "openai")
-VALID_MODES = ("plan", "execute", "analyze")
+VALID_MODES = ("plan", "execute", "analyze", "auto-plan", "auto-execute", "auto-verify")
 
 _LOCK = threading.RLock()
 

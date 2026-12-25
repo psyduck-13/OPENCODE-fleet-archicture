@@ -81,6 +81,7 @@ prompts = {
     "plan": (repo / "opencode/prompts/plan.md").read_text(encoding="utf-8"),
     "execute": (repo / "opencode/prompts/execute.md").read_text(encoding="utf-8"),
     "analyze": (repo / "opencode/prompts/analyze.md").read_text(encoding="utf-8"),
+    "fast": (repo / "opencode/prompts/fast.md").read_text(encoding="utf-8"),
 }
 
 cfg = {
@@ -105,6 +106,12 @@ cfg = {
             "mode": "primary",
             "system": prompts["analyze"],
             "steps": 20,
+        },
+        "fleet-fast": {
+            "description": "Fleet v2 Fast-Loop Mode — automatically runs auto-plan, auto-execute, and auto-verify for small defined tasks",
+            "mode": "primary",
+            "system": prompts["fast"],
+            "steps": 60,
         },
     },
     "providers": {

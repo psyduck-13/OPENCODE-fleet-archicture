@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
+import subprocess
 import sys
 import threading
 import time
@@ -389,7 +390,9 @@ class NodeRowWidget(W.QFrame):
             gpu = m.get("gpu") or {}
             gpu_pct = float(gpu.get("util_percent", 0.0)) if gpu.get("available") else 0.0
             gpu_txt = f"{gpu_pct:.0f}% ({gpu.get('vram_used_gb', 0):.1f}/{gpu.get('vram_total_gb', 0):.1f}G)" if gpu.get("available") else "CPU"
-            self.stats_lbl.setText(f"CPU: {cpu:.0f}% · GPU: {gpu_txt} · RAM: {ram.get('used_gb', 0):.1f}/{ram.get('total_gb', 0):.1f} GB")
+            tok_s = float(n.get("tok_s") or 0.0)
+            tok_part = f" · {tok_s:.1f} tok/s" if tok_s > 0 else ""
+            self.stats_lbl.setText(f"CPU: {cpu:.0f}% · GPU: {gpu_txt} · RAM: {ram.get('used_gb', 0):.1f}/{ram.get('total_gb', 0):.1f} GB{tok_part}")
             load_pct = max(gpu_pct, float(cpu))
             if self.clear_pending_if_done():
                 return
@@ -449,21 +452,15 @@ class OrchestratorWidget(W.QWidget):
         surface.setObjectName("surface")
         outer.addWidget(surface)
 
-        main_row = W.QHBoxLayout(surface)
-        main_row.setContentsMargins(12, 10, 12, 12)
-        main_row.setSpacing(10)
+        main_col = W.QVBoxLayout(surface)
+        main_col.setContentsMargins(12, 10, 12, 12)
+        main_col.setSpacing(8)
 
         left_container = W.QWidget()
-        left_container.setFixedWidth(384)
         layout = W.QVBoxLayout(left_container)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(8)
-        main_row.addWidget(left_container)
-
-        # Sliding Right-Side Graphical Topology Panel
-        self.topology_graph = TopologyGraphWidget()
-        self.topology_graph.hide()
-        main_row.addWidget(self.topology_graph, 1)
+        main_col.addWidget(left_container)
 
         # Header
         header = W.QHBoxLayout()
@@ -474,10 +471,20 @@ class OrchestratorWidget(W.QWidget):
         self.mode_badge.setStyleSheet("background: #1E3A8A; color: #BFDBFE; border-radius: 5px; padding: 2px 7px; font-size: 10px; font-weight: 700;")
         header.addWidget(self.mode_badge)
         header.addStretch(1)
-        self.graph_btn = W.QPushButton("Graph ▸")
+        self.abort_btn = W.QPushButton("Stop Run")
+        self.abort_btn.setToolTip("Terminate active workflow, kill stuck MCP workers, and release all claimed nodes")
+        self.abort_btn.setStyleSheet(
+            "QPushButton { background: #7F1D1D; border: 1px solid #B91C1C; color: #FEE2E2; border-radius: 5px; font-size: 9.5px; font-weight: 700; padding: 2px 7px; }"
+            "QPushButton:hover { background: #991B1B; border-color: #EF4444; }"
+            "QPushButton:pressed { background: #450A0A; }"
+            "QPushButton:disabled { background: #1E293B; border-color: #334155; color: #64748B; }"
+        )
+        self.abort_btn.clicked.connect(self._on_abort_workflow)
+        header.addWidget(self.abort_btn)
+        self.graph_btn = W.QPushButton("Graph ▾")
         self.graph_btn.setCheckable(True)
         self.graph_btn.setChecked(False)
-        self.graph_btn.setToolTip("Expand/collapse live graphical topology viewer on the right")
+        self.graph_btn.setToolTip("Expand/collapse live graphical topology viewer below header")
         self.graph_btn.setStyleSheet("background: #1E293B; border: 1px solid #334155; color: #CBD5E1; border-radius: 5px; font-size: 9.5px; font-weight: 700; padding: 2px 7px;")
         self.graph_btn.clicked.connect(self._on_toggle_graph)
         header.addWidget(self.graph_btn)
@@ -499,6 +506,11 @@ class OrchestratorWidget(W.QWidget):
         close_btn.clicked.connect(self.hide)
         header.addWidget(close_btn)
         layout.addLayout(header)
+
+        # Collapsible Graphical Topology Panel directly below the header bar
+        self.topology_graph = TopologyGraphWidget()
+        self.topology_graph.hide()
+        layout.addWidget(self.topology_graph)
 
         # Master Selector Card
         mcard = W.QFrame()
@@ -665,35 +677,79 @@ class OrchestratorWidget(W.QWidget):
         self.offline_toggle_btn.setText(f"Offline Nodes ({count})  {arrow}")
         self.adjustSize()
 
+    def _on_abort_workflow(self) -> None:
+        self.abort_btn.setEnabled(False)
+        self.abort_btn.setText("Stopping…")
+
+        def _work():
+            released = 0
+            flag_path = Path.home() / ".config" / "fleet-v2" / "abort.flag"
+            try:
+                flag_path.parent.mkdir(parents=True, exist_ok=True)
+                flag_path.write_text(str(time.time()), encoding="utf-8")
+            except Exception:
+                pass
+            # Kill active/orphaned MCP worker processes so in-flight HTTP calls to Ollama drop immediately
+            try:
+                subprocess.run(["pkill", "-TERM", "-f", "mcp_server/server.py"], capture_output=True, timeout=3)
+            except Exception:
+                pass
+            # Release every online node claim
+            try:
+                for n in self.client.get_all_nodes(timeout=1.5):
+                    if n.get("online") and n.get("agent_online"):
+                        try:
+                            self.client.node_action(str(n["id"]), "release")
+                            released += 1
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+            # Mark any 'running' tasks in active plan as 'aborted'
+            try:
+                st = self.client.store.read()
+                pp = st.get("active_plan_path")
+                if pp and Path(pp).is_file():
+                    from mcp_server.planner import PlanStore
+                    ps = PlanStore(Path(pp).parent.parent)
+                    plan = ps.load_plan()
+                    for t in plan.get("tasks", []):
+                        if t.get("status") == "running":
+                            ps.update_task(str(t["id"]), status="aborted", last_error="Terminated from Orchestrator UI")
+            except Exception:
+                pass
+            try:
+                self.client.store.set_mode("plan")
+            except Exception:
+                pass
+            # Clear abort flag after short grace window so the next run starts clean
+            time.sleep(0.6)
+            try:
+                flag_path.unlink(missing_ok=True)
+            except Exception:
+                pass
+            self._probe_result_ready.emit(
+                "Terminate Workflow",
+                True,
+                f"Stopped active MCP worker(s) and released {released} online node(s).\n\nOllama services remain ready for your next run.",
+            )
+            self.poll_async()
+
+        threading.Thread(target=_work, daemon=True).start()
+
     def _on_toggle_graph(self) -> None:
         expand = self.graph_btn.isChecked()
         self._graph_expanded = expand
-        self.graph_btn.setText("Graph ◂" if expand else "Graph ▸")
+        self.graph_btn.setText("Graph ▴" if expand else "Graph ▾")
         self.graph_btn.setStyleSheet(
             "background: #1E3A5F; border: 1px solid #3B82F6; color: #BFDBFE; border-radius: 5px; font-size: 9.5px; font-weight: 700; padding: 2px 7px;"
             if expand else
             "background: #1E293B; border: 1px solid #334155; color: #CBD5E1; border-radius: 5px; font-size: 9.5px; font-weight: 700; padding: 2px 7px;"
         )
-        start_w = self.width()
-        end_w = self._expanded_width if expand else self._base_width
-        if expand:
-            self.topology_graph.show()
-        anim = C.QVariantAnimation(self)
-        anim.setDuration(220)
-        anim.setStartValue(start_w)
-        anim.setEndValue(end_w)
-        anim.setEasingCurve(C.QEasingCurve.OutCubic)
-        anim.valueChanged.connect(lambda v: self.setFixedWidth(int(v)))
-
-        def _done():
-            if not expand:
-                self.topology_graph.hide()
-            self.setFixedWidth(end_w)
-            self.adjustSize()
-
-        anim.finished.connect(_done)
-        self._graph_anim = anim
-        anim.start()
+        self.topology_graph.setVisible(expand)
+        self.mode_badge.setVisible(not expand)
+        self.setFixedWidth(self._base_width)
+        self.adjustSize()
 
     def _style_pin_btn(self, on_top: bool) -> None:
         if on_top:
@@ -747,10 +803,13 @@ class OrchestratorWidget(W.QWidget):
         self.poll_async()
 
     def _show_probe_popup(self, title: str, ok: bool, detail: str) -> None:
+        if title == "Terminate Workflow":
+            self.abort_btn.setEnabled(True)
+            self.abort_btn.setText("Stop Run")
         box = W.QMessageBox(self)
-        box.setWindowTitle(f"Probe Result — {title}")
+        box.setWindowTitle(title if title == "Terminate Workflow" else f"Probe Result — {title}")
         box.setIcon(W.QMessageBox.Information if ok else W.QMessageBox.Warning)
-        box.setText(f"{'✅ Reachable' if ok else '❌ Probe Failed'} — {title}")
+        box.setText(title if title == "Terminate Workflow" else f"{'✅ Reachable' if ok else '❌ Probe Failed'} — {title}")
         box.setInformativeText(detail)
         box.setStandardButtons(W.QMessageBox.Ok)
         box.setWindowFlags(box.windowFlags() | C.Qt.WindowStaysOnTopHint)
@@ -872,8 +931,26 @@ class OrchestratorWidget(W.QWidget):
             if pp:
                 plan_info = load_json_safe(Path(pp))
             oc_ctx = opencode_active_context()
-            if oc_ctx.get("mode") and oc_ctx["mode"] != state.get("active_mode"):
-                state["active_mode"] = oc_ctx["mode"]
+            oc_mode = oc_ctx.get("mode", "")
+            cur_mode = str(state.get("active_mode") or "")
+            if "fast" in str(oc_ctx.get("agent") or "").lower():
+                auto_map = {
+                    "plan": "auto-plan",
+                    "execute": "auto-execute",
+                    "analyze": "auto-verify",
+                    "auto-plan": "auto-plan",
+                    "auto-execute": "auto-execute",
+                    "auto-verify": "auto-verify",
+                }
+                state["active_mode"] = auto_map.get(cur_mode, oc_mode or "auto-plan")
+                # Never show AUTO-PLAN while any enabled online node is actively executing a task
+                if state["active_mode"] == "auto-plan" and any(
+                    n.get("online") and n.get("enabled_by_user") and n.get("current_user") and n.get("loaded_models")
+                    for n in nodes
+                ):
+                    state["active_mode"] = "auto-execute"
+            elif oc_mode and oc_mode != cur_mode:
+                state["active_mode"] = oc_mode
             self._snapshot_ready.emit({
                 "state": state,
                 "master": master,
@@ -901,6 +978,9 @@ class OrchestratorWidget(W.QWidget):
             "PLAN": ("#1E3A8A", "#BFDBFE"),
             "EXECUTE": ("#14532D", "#86EFAC"),
             "ANALYZE": ("#4C1D95", "#DDD6FE"),
+            "AUTO-PLAN": ("#0E4F6E", "#7DD3FC"),
+            "AUTO-EXECUTE": ("#14532D", "#86EFAC"),
+            "AUTO-VERIFY": ("#4C1D95", "#DDD6FE"),
         }
         mbg, mfg = mode_colors.get(mode, ("#1E3A8A", "#BFDBFE"))
         self.mode_badge.setStyleSheet(

@@ -13,13 +13,15 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import threading
+import time
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from orchestrator.fleet_client import FleetClient
+from orchestrator.fleet_client import FleetClient, opencode_active_context
 from orchestrator.state import FleetStateStore
 from mcp_server.executor import FleetExecutor
 from mcp_server.planner import PlanStore
@@ -138,14 +140,173 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {"workspace_dir": {"type": "string"}},
         },
     },
+    {
+        "name": "fleet_execute_batch",
+        "description": "Execute all pending tasks in .fleet/plan.json using a dynamic work-stealing queue across ALL online, enabled, unlocked Ollama nodes in parallel. As soon as any node finishes and becomes idle, it immediately pulls the next queued task.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "workspace_dir": {"type": "string"},
+                "task_ids": {"type": "array", "items": {"type": "string"}},
+                "max_retries": {"type": "integer"},
+            },
+        },
+    },
+    {
+        "name": "fleet_set_phase",
+        "description": "Update the live phase badge shown on the Orchestrator Widget and Topology Graph during Fast-Loop mode (auto-plan / auto-execute / auto-verify).",
+        "inputSchema": {
+            "type": "object",
+            "required": ["phase"],
+            "properties": {
+                "phase": {"type": "string", "enum": ["auto-plan", "auto-execute", "auto-verify"]},
+            },
+        },
+    },
 ]
+
+
+def _is_fast_mode(client: FleetClient) -> bool:
+    cur = str(client.store.read().get("active_mode") or "")
+    if cur.startswith("auto-"):
+        return True
+    try:
+        return "fast" in str(opencode_active_context().get("agent") or "").lower()
+    except Exception:
+        return False
 
 
 def _default_ws(args: dict[str, Any]) -> str:
     return str(args.get("workspace_dir") or os.getcwd())
 
 
+def _execute_batch(args: dict[str, Any], client: FleetClient, executor: FleetExecutor) -> dict[str, Any]:
+    ws = _default_ws(args)
+    store = PlanStore(ws)
+    plan = store.load_plan()
+    if not plan:
+        return {"ok": False, "error": f"No plan found at {store.plan_path}"}
+
+    want_ids = set(str(x) for x in (args.get("task_ids") or []))
+    pending = [
+        t for t in plan.get("tasks", [])
+        if (t.get("id") in want_ids if want_ids else t.get("status") not in ("passed",))
+    ]
+    if not pending:
+        return {"ok": True, "total": 0, "passed": 0, "failed": 0, "escalated": 0, "elapsed_s": 0.0, "results": []}
+
+    client.store.set_mode("auto-execute" if _is_fast_mode(client) else "execute")
+    nodes = client.get_all_nodes()
+    eligible = [
+        n for n in nodes
+        if n.get("online") and n.get("enabled_by_user")
+        and not (n.get("agent_online") and not n.get("orchestrator_control_enabled", True))
+    ]
+    if not eligible:
+        return {"ok": False, "error": "No online, enabled, unlocked worker nodes available."}
+
+    max_retries = int(args.get("max_retries", 2))
+
+    queue_lock = threading.Lock()
+    queue_items = list(pending)
+    results: list[dict[str, Any]] = []
+    results_lock = threading.Lock()
+    t_batch0 = time.monotonic()
+
+    def _pop_for_node(node_id: str) -> dict[str, Any] | None:
+        with queue_lock:
+            if not queue_items:
+                return None
+            # Prefer a task explicitly assigned to this node; otherwise steal next queued task
+            for idx, item in enumerate(queue_items):
+                assigned = str(item.get("assigned_node") or "auto")
+                if assigned == node_id:
+                    return queue_items.pop(idx)
+            return queue_items.pop(0)
+
+    def _worker(node: dict[str, Any]) -> None:
+        nid = str(node.get("id") or "")
+        while True:
+            task = _pop_for_node(nid)
+            if task is None:
+                return
+            tid = str(task.get("id") or "task")
+            assigned = str(task.get("assigned_node") or "auto")
+            pref_model = str(task.get("preferred_model") or "") if assigned in (nid, "auto", "") else ""
+            t0 = time.monotonic()
+            try:
+                store.update_task(tid, status="running", last_worker=nid)
+            except Exception:
+                pass
+            try:
+                res = executor.execute_task(
+                    instruction=str(task.get("instruction") or ""),
+                    workspace_dir=ws,
+                    target_files=list(task.get("target_files") or []),
+                    context_files=list(task.get("context_files") or []),
+                    verify_cmd=str(task.get("verify_cmd") or ""),
+                    preferred_node=nid,
+                    preferred_model=pref_model,
+                    max_retries=max_retries,
+                    auto_apply=True,
+                    task_id=tid,
+                )
+            except Exception as exc:
+                res = {"status": "failed", "node": nid, "model": pref_model, "last_error": str(exc)}
+            elapsed = round(time.monotonic() - t0, 2)
+            st = str(res.get("status") or "failed")
+            worker_label = f"{res.get('node', nid)}:{res.get('model', '')}".strip(":")
+            try:
+                store.update_task(
+                    tid,
+                    status=st,
+                    last_worker=worker_label,
+                    last_error=str(res.get("last_error", res.get("reason", "")))[:400],
+                    attempts=len(res.get("attempts") or []),
+                )
+            except Exception:
+                pass
+            with results_lock:
+                results.append({
+                    "task_id": tid,
+                    "node": res.get("node", nid),
+                    "model": res.get("model", ""),
+                    "status": st,
+                    "elapsed_s": elapsed,
+                    "target_files": list(task.get("target_files") or []),
+                    "attempts": len(res.get("attempts") or []),
+                    "error": str(res.get("last_error", res.get("reason", "")))[:300] if st != "passed" else "",
+                })
+
+    threads = [threading.Thread(target=_worker, args=(n,), daemon=True) for n in eligible]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+
+    passed = sum(1 for r in results if r["status"] == "passed")
+    escalated = sum(1 for r in results if r["status"] == "escalate_to_master")
+    failed = len(results) - passed - escalated
+    return {
+        "ok": failed == 0,
+        "total": len(results),
+        "passed": passed,
+        "escalated": escalated,
+        "failed": failed,
+        "nodes_used": [n.get("id") for n in eligible],
+        "elapsed_s": round(time.monotonic() - t_batch0, 2),
+        "results": sorted(results, key=lambda r: r["task_id"]),
+    }
+
+
 def handle_tool_call(name: str, args: dict[str, Any], client: FleetClient, executor: FleetExecutor) -> dict[str, Any]:
+    if name == "fleet_set_phase":
+        phase = str(args.get("phase") or "auto-plan").lower()
+        if phase not in ("auto-plan", "auto-execute", "auto-verify"):
+            return {"ok": False, "error": f"Invalid phase: {phase}"}
+        client.store.set_mode(phase)
+        return {"ok": True, "phase": phase}
+
     if name == "fleet_get_master":
         return client.get_active_master()
 
@@ -169,16 +330,22 @@ def handle_tool_call(name: str, args: dict[str, Any], client: FleetClient, execu
             checklist=list(args.get("checklist", [])),
             master=master_id,
         )
-        client.store.update(active_mode="plan", active_plan_path=str(store.plan_path))
+        client.store.update(
+            active_mode="auto-plan" if _is_fast_mode(client) else "plan",
+            active_plan_path=str(store.plan_path),
+        )
         return {"ok": True, "plan_path": str(store.plan_path), "plan": plan}
 
     if name == "fleet_get_plan":
         store = PlanStore(_default_ws(args))
         return {"plan_path": str(store.plan_path), "plan": store.load_plan()}
 
+    if name == "fleet_execute_batch":
+        return _execute_batch(args, client, executor)
+
     if name == "fleet_execute_task":
         ws = _default_ws(args)
-        client.store.set_mode("execute")
+        client.store.set_mode("auto-execute" if _is_fast_mode(client) else "execute")
         res = executor.execute_task(
             instruction=str(args["instruction"]),
             workspace_dir=ws,
@@ -207,7 +374,7 @@ def handle_tool_call(name: str, args: dict[str, Any], client: FleetClient, execu
 
     if name == "fleet_verify_checklist":
         ws = _default_ws(args)
-        client.store.set_mode("analyze")
+        client.store.set_mode("auto-verify" if _is_fast_mode(client) else "analyze")
         store = PlanStore(ws)
         plan = store.load_plan()
         if not plan:
@@ -235,9 +402,36 @@ def handle_tool_call(name: str, args: dict[str, Any], client: FleetClient, execu
     return {"error": f"Unknown tool: {name}"}
 
 
+_STDOUT_LOCK = threading.Lock()
+
+
 def _write_msg(obj: dict[str, Any]) -> None:
-    sys.stdout.write(json.dumps(obj) + "\n")
-    sys.stdout.flush()
+    payload = json.dumps(obj) + "\n"
+    with _STDOUT_LOCK:
+        sys.stdout.write(payload)
+        sys.stdout.flush()
+
+
+def _dispatch_tool_call(req_id: Any, name: str, arguments: dict[str, Any], client: FleetClient, executor: FleetExecutor) -> None:
+    try:
+        out = handle_tool_call(name, arguments, client, executor)
+        _write_msg({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "content": [{"type": "text", "text": json.dumps(out, indent=2)}],
+                "isError": bool(out.get("error") and name not in ("fleet_execute_task", "fleet_execute_batch")),
+            },
+        })
+    except Exception as exc:
+        _write_msg({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "content": [{"type": "text", "text": json.dumps({"error": str(exc)})}],
+                "isError": True,
+            },
+        })
 
 
 def main() -> int:
@@ -273,25 +467,11 @@ def main() -> int:
             params = req.get("params") or {}
             name = str(params.get("name", ""))
             arguments = params.get("arguments") or {}
-            try:
-                out = handle_tool_call(name, arguments, client, executor)
-                _write_msg({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "content": [{"type": "text", "text": json.dumps(out, indent=2)}],
-                        "isError": bool(out.get("error") and name != "fleet_execute_task"),
-                    },
-                })
-            except Exception as exc:
-                _write_msg({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "content": [{"type": "text", "text": json.dumps({"error": str(exc)})}],
-                        "isError": True,
-                    },
-                })
+            threading.Thread(
+                target=_dispatch_tool_call,
+                args=(req_id, name, arguments, client, executor),
+                daemon=True,
+            ).start()
     return 0
 
 
