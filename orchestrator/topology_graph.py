@@ -161,17 +161,17 @@ class TopologyGraphWidget(W.QFrame):
 
         p.setPen(G.QColor("#F8FAFC" if (highlighted or not offline) else "#64748B"))
         f1 = p.font()
-        f1.setPointSize(8)
+        f1.setPointSize(10)
         f1.setBold(True)
         p.setFont(f1)
-        p.drawText(C.QRectF(rect.left() + 19, rect.top() + 3, rect.width() - 23, 15), C.Qt.AlignVCenter | C.Qt.AlignLeft, title)
+        p.drawText(C.QRectF(rect.left() + 19, rect.top() + 1, rect.width() - 22, 18), C.Qt.AlignVCenter | C.Qt.AlignLeft, title)
 
         p.setPen(G.QColor("#94A3B8" if not offline else "#64748B"))
         f2 = p.font()
-        f2.setPointSize(6)
+        f2.setPointSize(8)
         f2.setBold(False)
         p.setFont(f2)
-        p.drawText(C.QRectF(rect.left() + 19, rect.top() + 17, rect.width() - 23, 13), C.Qt.AlignVCenter | C.Qt.AlignLeft, subtitle)
+        p.drawText(C.QRectF(rect.left() + 19, rect.top() + 17, rect.width() - 22, 15), C.Qt.AlignVCenter | C.Qt.AlignLeft, subtitle)
 
     def paintEvent(self, event) -> None:
         p = G.QPainter(self)
@@ -184,7 +184,7 @@ class TopologyGraphWidget(W.QFrame):
         # Header
         p.setPen(G.QColor("#94A3B8"))
         hf = p.font()
-        hf.setPointSize(7)
+        hf.setPointSize(9)
         hf.setBold(True)
         p.setFont(hf)
         p.drawText(C.QRectF(8, 7, w - 16, 15), C.Qt.AlignCenter, "FLEET TOPOLOGY")
@@ -312,16 +312,16 @@ class TopologyGraphWidget(W.QFrame):
         p.drawRoundedRect(hub_rect, 9, 9)
         p.setPen(G.QColor("#F8FAFC"))
         f_hub = p.font()
-        f_hub.setPointSize(9)
+        f_hub.setPointSize(11)
         f_hub.setBold(True)
         p.setFont(f_hub)
-        p.drawText(C.QRectF(hub_rect.left(), hub_rect.top() + 5, hub_rect.width(), 18), C.Qt.AlignCenter, "OpenCode")
+        p.drawText(C.QRectF(hub_rect.left(), hub_rect.top() + 3, hub_rect.width(), 22), C.Qt.AlignCenter, "OpenCode")
         p.setPen(G.QColor(hc))
         f_mode = p.font()
-        f_mode.setPointSize(7)
+        f_mode.setPointSize(9)
         f_mode.setBold(True)
         p.setFont(f_mode)
-        p.drawText(C.QRectF(hub_rect.left(), hub_rect.top() + 23, hub_rect.width(), 16), C.Qt.AlignCenter, f"MODE: {self._active_mode}")
+        p.drawText(C.QRectF(hub_rect.left(), hub_rect.top() + 24, hub_rect.width(), 18), C.Qt.AlignCenter, f"MODE: {self._active_mode}")
 
         # Draw Worker Node boxes
         for node, rect in node_rects:
@@ -345,7 +345,7 @@ class TopologyGraphWidget(W.QFrame):
 
         # Compact legend
         lf = p.font()
-        lf.setPointSize(6)
+        lf.setPointSize(8)
         lf.setBold(False)
         p.setFont(lf)
         p.setPen(G.QColor("#64748B"))
