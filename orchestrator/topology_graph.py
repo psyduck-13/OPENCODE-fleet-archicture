@@ -94,7 +94,8 @@ class TopologyGraphWidget(W.QFrame):
         c2: C.QPointF,
         end: C.QPointF,
         color_hex: str,
-        active: bool,
+        highlighted: bool,
+        streaming: bool,
         online: bool,
     ) -> None:
         path = G.QPainterPath(start)
@@ -107,32 +108,34 @@ class TopologyGraphWidget(W.QFrame):
             p.drawPath(path)
             return
 
-        if active:
+        if highlighted or streaming:
+            # Soft glow highlight (solid, no moving particles unless streaming)
             glow = G.QColor(col)
-            glow.setAlpha(60)
-            p.setPen(G.QPen(glow, 5.5, C.Qt.SolidLine, C.Qt.RoundCap))
+            glow.setAlpha(65 if streaming else 42)
+            p.setPen(G.QPen(glow, 5.5 if streaming else 4.2, C.Qt.SolidLine, C.Qt.RoundCap))
             p.setBrush(C.Qt.NoBrush)
             p.drawPath(path)
-            p.setPen(G.QPen(col, 2.0, C.Qt.SolidLine, C.Qt.RoundCap))
+            p.setPen(G.QPen(col, 2.1 if streaming else 1.8, C.Qt.SolidLine, C.Qt.RoundCap))
             p.drawPath(path)
 
-            p.setPen(C.Qt.NoPen)
-            for k in range(3):
-                t = (self._phase + k / 3.0) % 1.0
-                pt = _bezier(start, c1, c2, end, t)
-                p.setBrush(G.QColor(255, 255, 255, 225))
-                p.drawEllipse(pt, 3.0, 3.0)
-                p.setBrush(col)
-                p.drawEllipse(pt, 2.0, 2.0)
+            if streaming:
+                p.setPen(C.Qt.NoPen)
+                for k in range(3):
+                    t = (self._phase + k / 3.0) % 1.0
+                    pt = _bezier(start, c1, c2, end, t)
+                    p.setBrush(G.QColor(255, 255, 255, 225))
+                    p.drawEllipse(pt, 3.0, 3.0)
+                    p.setBrush(col)
+                    p.drawEllipse(pt, 2.0, 2.0)
 
-                t_back = (1.0 - (self._phase + (k + 0.5) / 3.0)) % 1.0
-                pt2 = _bezier(start, c1, c2, end, t_back)
-                p.setBrush(G.QColor(col.red(), col.green(), col.blue(), 190))
-                p.drawEllipse(pt2, 2.3, 2.3)
+                    t_back = (1.0 - (self._phase + (k + 0.5) / 3.0)) % 1.0
+                    pt2 = _bezier(start, c1, c2, end, t_back)
+                    p.setBrush(G.QColor(col.red(), col.green(), col.blue(), 190))
+                    p.drawEllipse(pt2, 2.3, 2.3)
         else:
             muted = G.QColor(col)
-            muted.setAlpha(105)
-            p.setPen(G.QPen(muted, 1.3, C.Qt.SolidLine))
+            muted.setAlpha(95)
+            p.setPen(G.QPen(muted, 1.2, C.Qt.SolidLine))
             p.setBrush(C.Qt.NoBrush)
             p.drawPath(path)
 
@@ -232,7 +235,7 @@ class TopologyGraphWidget(W.QFrame):
 
         for idx, (mid, label, accent, side, rect, is_sel) in enumerate(master_rects):
             live = self._masters_live.get(mid) or {}
-            is_active = is_sel and (bool(live.get("active")) or bool(live.get("rate")))
+            is_streaming = is_sel and bool(live.get("active"))
             if side == "right":
                 start = C.QPointF(rect.right(), rect.center().y())
                 end = top_anchors[mid]
@@ -244,7 +247,7 @@ class TopologyGraphWidget(W.QFrame):
                 end = top_anchors[mid]
                 c1 = C.QPointF(rail_left_x, start.y())
                 c2 = C.QPointF(rail_left_x, end.y() - 18.0)
-            self._draw_bezier_link(p, start, c1, c2, end, accent, active=is_active, online=True)
+            self._draw_bezier_link(p, start, c1, c2, end, accent, highlighted=is_sel, streaming=is_streaming, online=True)
 
         # Draw OpenCode BOTTOM -> NODE curves (alternating left/right side rails)
         for idx, (node, rect) in enumerate(node_rects):
@@ -287,7 +290,8 @@ class TopologyGraphWidget(W.QFrame):
                 c2,
                 end,
                 col,
-                active=busy or (enabled and not locked and ollama_up and bool(node.get("loaded_models"))),
+                highlighted=enabled and not locked and ollama_up,
+                streaming=busy,
                 online=online and enabled and not locked,
             )
 
