@@ -215,7 +215,27 @@ class TopologyGraphWidget(W.QFrame):
         box_x = cx - box_w / 2.0
         m_h = 33.0
         m_gap = 8.0
-        y_cur = 28.0
+        hub_w = 136.0
+        hub_h = 46.0
+        master_to_hub_gap = 24.0
+        hub_to_nodes_gap = 26.0
+        n_gap = 7.0
+
+        nodes = self._nodes or []
+        n_count = max(1, len(nodes))
+        header_bottom = 28.0
+        legend_top = h - 24.0
+        inner_h = max(240.0, legend_top - header_bottom)
+
+        masters_block_h = len(MASTER_META) * m_h + max(0, len(MASTER_META) - 1) * m_gap
+        fixed_h = masters_block_h + master_to_hub_gap + hub_h + hub_to_nodes_gap
+        avail_nodes_h = max(100.0, inner_h - fixed_h)
+        n_h = min(36.0, max(28.0, (avail_nodes_h - n_gap * max(0, n_count - 1)) / n_count))
+        nodes_block_h = n_count * n_h + max(0, n_count - 1) * n_gap
+        total_graph_h = fixed_h + nodes_block_h
+
+        # Center the ENTIRE vertical graph (Masters + OpenCode + Nodes) vertically
+        y_cur = header_bottom + max(0.0, (inner_h - total_graph_h) / 2.0)
 
         # 1. Master rects stacked top-to-bottom
         master_rects: list[tuple[str, str, str, str, C.QRectF, bool]] = []
@@ -225,17 +245,10 @@ class TopologyGraphWidget(W.QFrame):
             y_cur += m_h + m_gap
 
         # 2. Central OpenCode hub below Masters (space for curves entering TOP)
-        hub_w = 136.0
-        hub_h = 46.0
-        hub_rect = C.QRectF(cx - hub_w / 2.0, y_cur + 24.0, hub_w, hub_h)
-        y_nodes_start = hub_rect.bottom() + 26.0
+        hub_rect = C.QRectF(cx - hub_w / 2.0, y_cur - m_gap + master_to_hub_gap, hub_w, hub_h)
+        y_nodes_start = hub_rect.bottom() + hub_to_nodes_gap
 
         # 3. Worker nodes stacked vertically below OpenCode (sorted online -> invoked -> excluded -> offline)
-        nodes = self._nodes or []
-        n_count = max(1, len(nodes))
-        avail_h = max(120.0, h - y_nodes_start - 26.0)
-        n_gap = 7.0
-        n_h = min(36.0, max(28.0, (avail_h - n_gap * max(0, n_count - 1)) / n_count))
         node_rects: list[tuple[dict[str, Any], C.QRectF]] = []
         ny = y_nodes_start
         for node in nodes:
