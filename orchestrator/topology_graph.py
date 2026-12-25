@@ -29,6 +29,17 @@ MASTER_META = (
     ("openai", "OpenAI GPT", "#A78BFA", "right"),
 )
 
+NODE_COLORS = {
+    "asus-tuf": "#22C55E",
+    "lenovo-i9": "#38BDF8",
+    "lenovo-i7": "#F59E0B",
+    "soham-p14": "#A78BFA",
+    "abdullah-p14s": "#EC4899",
+}
+UNIFORM_LINK_HEX = "#60A5FA"
+UNIFORM_BOX_BORDER = "#475569"
+UNIFORM_ACTIVE_BORDER = "#60A5FA"
+
 
 def _node_rank(node: dict[str, Any]) -> tuple[int, str]:
     online = bool(node.get("online"))
@@ -93,14 +104,15 @@ class TopologyGraphWidget(W.QFrame):
         c1: C.QPointF,
         c2: C.QPointF,
         end: C.QPointF,
-        color_hex: str,
+        particle_color_hex: str,
         highlighted: bool,
         streaming: bool,
         online: bool,
     ) -> None:
         path = G.QPainterPath(start)
         path.cubicTo(c1, c2, end)
-        col = G.QColor(color_hex)
+        base_col = G.QColor(UNIFORM_LINK_HEX)
+        part_col = G.QColor(particle_color_hex)
 
         if not online:
             p.setPen(G.QPen(G.QColor(100, 116, 139, 75), 1.1, C.Qt.DashLine))
@@ -109,32 +121,33 @@ class TopologyGraphWidget(W.QFrame):
             return
 
         if highlighted or streaming:
-            # Soft glow highlight (solid, no moving particles unless streaming)
-            glow = G.QColor(col)
-            glow.setAlpha(65 if streaming else 42)
-            p.setPen(G.QPen(glow, 5.5 if streaming else 4.2, C.Qt.SolidLine, C.Qt.RoundCap))
+            # Uniform crisp highlight color across all involved nodes & masters
+            glow = G.QColor(base_col)
+            glow.setAlpha(60 if streaming else 40)
+            p.setPen(G.QPen(glow, 5.2 if streaming else 4.0, C.Qt.SolidLine, C.Qt.RoundCap))
             p.setBrush(C.Qt.NoBrush)
             p.drawPath(path)
-            p.setPen(G.QPen(col, 2.1 if streaming else 1.8, C.Qt.SolidLine, C.Qt.RoundCap))
+            p.setPen(G.QPen(base_col, 2.0 if streaming else 1.7, C.Qt.SolidLine, C.Qt.RoundCap))
             p.drawPath(path)
 
             if streaming:
+                # Transfer animation uses the node/master's UNIQUE dot color
                 p.setPen(C.Qt.NoPen)
                 for k in range(3):
                     t = (self._phase + k / 3.0) % 1.0
                     pt = _bezier(start, c1, c2, end, t)
-                    p.setBrush(G.QColor(255, 255, 255, 225))
-                    p.drawEllipse(pt, 3.0, 3.0)
-                    p.setBrush(col)
-                    p.drawEllipse(pt, 2.0, 2.0)
+                    p.setBrush(G.QColor(255, 255, 255, 230))
+                    p.drawEllipse(pt, 3.2, 3.2)
+                    p.setBrush(part_col)
+                    p.drawEllipse(pt, 2.2, 2.2)
 
                     t_back = (1.0 - (self._phase + (k + 0.5) / 3.0)) % 1.0
                     pt2 = _bezier(start, c1, c2, end, t_back)
-                    p.setBrush(G.QColor(col.red(), col.green(), col.blue(), 190))
-                    p.drawEllipse(pt2, 2.3, 2.3)
+                    p.setBrush(G.QColor(part_col.red(), part_col.green(), part_col.blue(), 210))
+                    p.drawEllipse(pt2, 2.5, 2.5)
         else:
-            muted = G.QColor(col)
-            muted.setAlpha(95)
+            muted = G.QColor(base_col)
+            muted.setAlpha(85)
             p.setPen(G.QPen(muted, 1.2, C.Qt.SolidLine))
             p.setBrush(C.Qt.NoBrush)
             p.drawPath(path)
@@ -145,22 +158,20 @@ class TopologyGraphWidget(W.QFrame):
         rect: C.QRectF,
         title: str,
         subtitle: str,
-        accent_hex: str,
+        dot_hex: str,
         highlighted: bool,
         offline: bool = False,
     ) -> None:
-        bg = G.QColor("#17263A" if highlighted else ("#12151C" if offline else "#111A26"))
-        border = G.QColor(accent_hex if highlighted else ("#2B2026" if offline else "#334155"))
+        bg = G.QColor("#162232" if highlighted else ("#12151C" if offline else "#111A26"))
+        border = G.QColor(UNIFORM_ACTIVE_BORDER if highlighted else ("#2B2026" if offline else UNIFORM_BOX_BORDER))
         p.setBrush(bg)
-        p.setPen(G.QPen(border, 1.7 if highlighted else 1.0))
+        p.setPen(G.QPen(border, 1.6 if highlighted else 1.0))
         p.drawRoundedRect(rect, 7, 7)
 
-        dot_col = G.QColor("#EF4444" if offline else accent_hex)
-        if not highlighted and not offline:
-            dot_col.setAlpha(160)
+        dot_col = G.QColor("#64748B" if offline else dot_hex)
         p.setPen(C.Qt.NoPen)
         p.setBrush(dot_col)
-        p.drawEllipse(C.QPointF(rect.left() + 10, rect.top() + rect.height() / 2.0), 3.5, 3.5)
+        p.drawEllipse(C.QPointF(rect.left() + 10, rect.top() + rect.height() / 2.0), 4.0, 4.0)
 
         p.setPen(G.QColor("#F8FAFC" if (highlighted or not offline) else "#64748B"))
         f1 = p.font()
@@ -255,18 +266,7 @@ class TopologyGraphWidget(W.QFrame):
             enabled = bool(node.get("enabled_by_user"))
             locked = online and bool(node.get("agent_online")) and not node.get("orchestrator_control_enabled", True)
             busy = online and bool(node.get("current_user")) and bool(node.get("loaded_models"))
-            ollama_up = online and node.get("ollama_status") == "active"
-
-            if not online:
-                col = "#EF4444"
-            elif busy:
-                col = "#22C55E"
-            elif not enabled or locked:
-                col = "#F59E0B"
-            elif ollama_up:
-                col = "#38BDF8"
-            else:
-                col = "#64748B"
+            col = NODE_COLORS.get(str(node.get("id", "")), "#38BDF8")
 
             use_right = (idx % 2 == 0)
             offset_step = (idx // 2) * 5.0
@@ -334,18 +334,18 @@ class TopologyGraphWidget(W.QFrame):
             locked = online and bool(node.get("agent_online")) and not node.get("orchestrator_control_enabled", True)
             loaded = node.get("loaded_models") or []
             name = str(node.get("name") or node.get("id"))[:18]
+            dot_col = NODE_COLORS.get(str(node.get("id", "")), "#38BDF8")
             if not online:
-                sub, accent = "NotAvailable", "#EF4444"
+                sub = "NotAvailable"
             elif not enabled or locked:
-                sub, accent = "NotEnabled", "#F59E0B"
+                sub = "NotEnabled"
             elif loaded:
                 sub = str(loaded[0])[:22]
-                accent = "#22C55E" if node.get("current_user") else "#38BDF8"
             elif node.get("ollama_status") == "active":
-                sub, accent = "ON-(idle)", "#38BDF8"
+                sub = "ON-(idle)"
             else:
-                sub, accent = "ON-(invoked)", "#64748B"
-            self._draw_box(p, rect, name, sub, accent, highlighted=online and enabled and not locked, offline=not online)
+                sub = "ON-(invoked)"
+            self._draw_box(p, rect, name, sub, dot_col, highlighted=online and enabled and not locked, offline=not online)
 
         # Compact legend
         lf = p.font()
