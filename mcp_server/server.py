@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from orchestrator.app_launcher import ensure_domain_app, probe_all_domains
 from orchestrator.fleet_client import FleetClient, opencode_active_context
 from orchestrator.state import FleetStateStore
 from mcp_server.executor import FleetExecutor
@@ -160,6 +161,22 @@ TOOLS: list[dict[str, Any]] = [
             "required": ["phase"],
             "properties": {
                 "phase": {"type": "string", "enum": ["auto-plan", "auto-execute", "auto-verify"]},
+            },
+        },
+    },
+    {
+        "name": "fleet_get_domains",
+        "description": "Return the user's active work-type toggles from the Orchestrator Widget (coding / cad / blender / pcb) along with each local MCP app's live status and RPC socket health.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "fleet_ensure_app",
+        "description": "Ensure the local GUI application for an enabled domain (cad=FreeCAD, blender=Blender, pcb=KiCad) is launched on the ASUS orchestrator.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["domain"],
+            "properties": {
+                "domain": {"type": "string", "enum": ["coding", "cad", "blender", "pcb"]},
             },
         },
     },
@@ -307,11 +324,27 @@ def handle_tool_call(name: str, args: dict[str, Any], client: FleetClient, execu
         client.store.set_mode(phase)
         return {"ok": True, "phase": phase}
 
+    if name == "fleet_get_domains":
+        enabled_domains = client.store.read().get("enabled_domains") or {}
+        return {"enabled_domains": enabled_domains, "domains": probe_all_domains(enabled_domains)}
+
+    if name == "fleet_ensure_app":
+        did = str(args.get("domain") or "").lower()
+        enabled_domains = client.store.read().get("enabled_domains") or {}
+        if did != "coding" and not enabled_domains.get(did, False):
+            return {"ok": False, "domain": did, "error": f"Domain '{did}' is disabled in Orchestrator Widget."}
+        return ensure_domain_app(did)
+
     if name == "fleet_get_master":
         return client.get_active_master()
 
     if name == "fleet_get_nodes":
-        return {"nodes": client.get_all_nodes(), "master": client.get_active_master().get("id")}
+        enabled_domains = client.store.read().get("enabled_domains") or {}
+        return {
+            "nodes": client.get_all_nodes(),
+            "master": client.get_active_master().get("id"),
+            "enabled_domains": enabled_domains,
+        }
 
     if name == "fleet_node_service":
         return client.node_action(str(args["node_id"]), str(args["action"]), model=args.get("model"))

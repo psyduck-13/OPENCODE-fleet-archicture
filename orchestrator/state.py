@@ -20,6 +20,8 @@ STATE_FILE_NAME = "fleet_state.json"
 TOKEN_FILE_NAME = "node.token"
 VALID_MASTERS = ("deepseek", "nemotron", "openai")
 VALID_MODES = ("plan", "execute", "analyze", "auto-plan", "auto-execute", "auto-verify")
+VALID_DOMAINS = ("coding", "cad", "blender", "pcb")
+DEFAULT_DOMAINS = {"coding": True, "cad": False, "blender": False, "pcb": False}
 
 _LOCK = threading.RLock()
 
@@ -112,6 +114,7 @@ class FleetStateStore:
             else "deepseek",
             "active_mode": "plan",
             "enabled_nodes": enabled,
+            "enabled_domains": dict(DEFAULT_DOMAINS),
             "selected_models": {},
             "active_plan_path": "",
             "updated_at": time.time(),
@@ -129,6 +132,10 @@ class FleetStateStore:
                 base["active_mode"] = saved["active_mode"]
             if isinstance(saved.get("enabled_nodes"), dict):
                 base["enabled_nodes"].update({k: bool(v) for k, v in saved["enabled_nodes"].items()})
+            if isinstance(saved.get("enabled_domains"), dict):
+                for k, v in saved["enabled_domains"].items():
+                    if k in VALID_DOMAINS:
+                        base["enabled_domains"][k] = bool(v)
             if isinstance(saved.get("selected_models"), dict):
                 base["selected_models"].update({k: str(v) for k, v in saved["selected_models"].items() if v})
             if isinstance(saved.get("active_plan_path"), str):
@@ -151,6 +158,10 @@ class FleetStateStore:
                 data["active_mode"] = mode
             if "enabled_nodes" in changes and isinstance(changes["enabled_nodes"], dict):
                 data["enabled_nodes"].update({k: bool(v) for k, v in changes["enabled_nodes"].items()})
+            if "enabled_domains" in changes and isinstance(changes["enabled_domains"], dict):
+                for k, v in changes["enabled_domains"].items():
+                    if k in VALID_DOMAINS:
+                        data["enabled_domains"][k] = bool(v)
             if "selected_models" in changes and isinstance(changes["selected_models"], dict):
                 data["selected_models"].update({k: str(v) for k, v in changes["selected_models"].items()})
             if "active_plan_path" in changes:
@@ -167,6 +178,12 @@ class FleetStateStore:
 
     def set_node_enabled(self, node_id: str, enabled: bool) -> dict[str, Any]:
         return self.update(enabled_nodes={node_id: bool(enabled)})
+
+    def set_domain(self, domain: str, enabled: bool) -> dict[str, Any]:
+        d = str(domain).lower()
+        if d not in VALID_DOMAINS:
+            raise ValueError(f"Invalid domain '{d}'. Choose one of: {', '.join(VALID_DOMAINS)}")
+        return self.update(enabled_domains={d: bool(enabled)})
 
     def set_node_model(self, node_id: str, model: str) -> dict[str, Any]:
         return self.update(selected_models={node_id: model})

@@ -4,14 +4,15 @@ You are in **Fast-Loop Mode** (`fleet-fast`) — an automated end-to-end pipelin
 
 ## Phase 1 — AUTO-PLAN
 1. Call `fleet_set_phase` with `{"phase": "auto-plan"}`.
-2. Call `fleet_get_master` and `fleet_get_nodes` to check which nodes are online, enabled, unlocked, and which Ollama models are loaded/downloaded.
-3. Break the task into a small set of clean, independent subtasks assigned to the best enabled node/model (or Master for tricky parts) with concrete runnable `verify_cmd` checklist items.
+2. Call `fleet_get_master`, `fleet_get_domains`, and `fleet_get_nodes` to confirm active work types (`coding` / `cad` / `blender` / `pcb`), app MCP health, and online enabled nodes. **Only use MCP servers whose domain is toggled ON.**
+3. Break the task into small independent worker-node generation tasks (plus sequential GUI MCP apply steps if `cad` / `blender` / `pcb` is enabled) with runnable `verify_cmd` checklist items.
 4. Save the plan with `fleet_save_plan`. Keep instructions concise (no full source code inside the plan).
 
 ## Phase 2 — AUTO-EXECUTE
 1. Call `fleet_set_phase` with `{"phase": "auto-execute"}`.
-2. Call **`fleet_execute_batch`** so ALL planned tasks run concurrently through a **dynamic queue** across every online, enabled, unlocked node (as soon as a node finishes and becomes idle, it immediately takes the next queued task).
-3. Respect automatic verify → feedback retry → alternate model/node retry. Only write a file yourself if a task returns `"status": "escalate_to_master"`.
+2. If an enabled GUI app is closed, call `fleet_ensure_app`.
+3. Call **`fleet_execute_batch`** so ALL planned generation tasks run concurrently through the **dynamic queue** across every online, enabled, unlocked node.
+4. Apply any GUI outputs **sequentially per app** via the enabled `blender` / `freecad` / `kicad` MCP. Only write a file yourself if a task returns `"status": "escalate_to_master"`.
 
 ## Phase 3 — AUTO-VERIFY
 1. Call `fleet_set_phase` with `{"phase": "auto-verify"}`.

@@ -29,6 +29,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from orchestrator.app_launcher import ensure_domain_app, probe_all_domains
 from orchestrator.fleet_client import FleetClient, codex_limits, opencode_active_context
 from orchestrator.state import FleetStateStore, load_json_safe
 from orchestrator.topology_graph import TopologyGraphWidget
@@ -588,6 +589,29 @@ class OrchestratorWidget(W.QWidget):
         ml.addWidget(self.workflow_lbl)
         layout.addWidget(mcard)
 
+        # Work Types / Application MCP Selector Card
+        dcard = W.QFrame()
+        dcard.setObjectName("card")
+        dl = W.QVBoxLayout(dcard)
+        dl.setContentsMargins(10, 7, 10, 7)
+        dl.setSpacing(5)
+        dsec = W.QLabel("WORK TYPES (ACTIVE MCP SERVERS)")
+        dsec.setObjectName("section")
+        dl.addWidget(dsec)
+        drow = W.QHBoxLayout()
+        drow.setSpacing(5)
+        self.domain_btns: dict[str, W.QPushButton] = {}
+        for did, dlabel in (("coding", "Coding"), ("cad", "CAD"), ("blender", "Blender"), ("pcb", "PCB")):
+            btn = W.QPushButton(f"● {dlabel}")
+            btn.setCheckable(True)
+            btn.setChecked(did == "coding")
+            btn.setToolTip(f"Toggle {dlabel} workflow & MCP")
+            btn.clicked.connect(lambda checked, key=did: self._on_toggle_domain(key, checked))
+            self.domain_btns[did] = btn
+            drow.addWidget(btn)
+        dl.addLayout(drow)
+        layout.addWidget(dcard)
+
         # Feedback line
         self.feedback_lbl = W.QLabel("")
         self.feedback_lbl.setStyleSheet("color: #93C5FD; font-size: 10.5px;")
@@ -668,6 +692,51 @@ class OrchestratorWidget(W.QWidget):
         tray.activated.connect(lambda reason: (self.hide() if self.isVisible() else (self.showNormal(), self.raise_(), self.activateWindow())) if reason == W.QSystemTrayIcon.Trigger else None)
         tray.show()
         return tray
+
+    def _style_domain_btn(self, btn: W.QPushButton, label: str, enabled: bool, status: str) -> None:
+        dot_colors = {
+            "ready": "#22C55E",
+            "starting": "#F59E0B",
+            "no_socket": "#EF4444",
+            "missing": "#DC2626",
+            "stopped": "#64748B",
+        }
+        dot = dot_colors.get(status, "#64748B") if enabled else "#475569"
+        btn.setText(f"● {label}")
+        if enabled:
+            border = "#22C55E" if status == "ready" else ("#F59E0B" if status == "starting" else ("#EF4444" if status in ("no_socket", "missing") else "#3B82F6"))
+            bg = "#13281A" if status == "ready" else ("#2A2112" if status == "starting" else ("#2A161A" if status in ("no_socket", "missing") else "#1E3A5F"))
+            btn.setStyleSheet(
+                f"QPushButton {{ background: {bg}; border: 1px solid {border}; color: {dot}; border-radius: 6px; padding: 3px 6px; font-size: 10.5px; font-weight: 700; }}"
+                f"QPushButton:hover {{ border-color: #93C5FD; }}"
+            )
+        else:
+            btn.setStyleSheet(
+                "QPushButton { background: #111822; border: 1px solid #243345; color: #94A3B8; border-radius: 6px; padding: 3px 6px; font-size: 10.5px; font-weight: 600; }"
+                "QPushButton:hover { background: #1B2736; color: #E2E8F0; border-color: #3B82F6; }"
+            )
+
+    def _on_toggle_domain(self, domain_id: str, checked: bool) -> None:
+        def _work():
+            try:
+                self.client.store.set_domain(domain_id, checked)
+            except Exception as exc:
+                self._feedback_ready.emit(f"Domain error: {exc}", False)
+                return
+            if checked and domain_id != "coding":
+                res = ensure_domain_app(domain_id)
+                if res.get("ok"):
+                    msg = res.get("detail") or f"{domain_id.upper()} enabled"
+                    self._feedback_ready.emit(msg, True)
+                else:
+                    self._feedback_ready.emit(f"{domain_id.upper()}: {res.get('error', 'launch failed')}", False)
+            elif not checked and domain_id != "coding":
+                self._feedback_ready.emit(f"{domain_id.upper()} disabled (app left open safely)", True)
+            else:
+                self._feedback_ready.emit(f"Coding {'enabled' if checked else 'disabled'}", True)
+            self.poll_async()
+
+        threading.Thread(target=_work, daemon=True).start()
 
     def _on_toggle_offline(self) -> None:
         self._show_offline = self.offline_toggle_btn.isChecked()
@@ -951,11 +1020,13 @@ class OrchestratorWidget(W.QWidget):
                     state["active_mode"] = "auto-execute"
             elif oc_mode and oc_mode != cur_mode:
                 state["active_mode"] = oc_mode
+            domains = probe_all_domains(state.get("enabled_domains") or {})
             self._snapshot_ready.emit({
                 "state": state,
                 "master": master,
                 "all_masters": all_masters,
                 "nodes": nodes,
+                "domains": domains,
                 "codex": self._codex_cache,
                 "plan": plan_info,
                 "oc_ctx": oc_ctx,
@@ -1032,6 +1103,21 @@ class OrchestratorWidget(W.QWidget):
             self.workflow_lbl.setText(f"Plan: {plan.get('title', 'active')} · Checklist {done}/{len(checks)} verified")
         else:
             self.workflow_lbl.setText("Checklist: no active plan")
+
+        # Update Work Types (Application MCP) toggle chips
+        for d in (snap.get("domains") or []):
+            did = str(d.get("id") or "")
+            btn = self.domain_btns.get(did)
+            if not btn:
+                continue
+            en = bool(d.get("enabled"))
+            st = str(d.get("status") or "stopped")
+            if btn.isChecked() != en:
+                btn.blockSignals(True)
+                btn.setChecked(en)
+                btn.blockSignals(False)
+            self._style_domain_btn(btn, str(d.get("label") or did.title()), en, st)
+            btn.setToolTip(f"{d.get('label', did)} [{st.upper()}]\n{d.get('detail', '')}")
 
         nodes = list(snap.get("nodes") or [])
 

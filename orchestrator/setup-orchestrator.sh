@@ -142,6 +142,12 @@ cfg = {
         }
     },
 }
+sys.path.insert(0, str(repo))
+try:
+    from orchestrator.app_launcher import build_app_mcp_servers
+    cfg["mcp"]["servers"].update(build_app_mcp_servers())
+except Exception as exc:
+    print(f"  Note: skipped ApplicationMCP auto-registration ({exc})")
 out_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
 print(f"  Wrote {out_path}")
 PYEOF

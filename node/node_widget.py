@@ -89,6 +89,28 @@ def _http_json(url: str, method: str = "GET", payload: dict[str, Any] | None = N
 
 
 def _launch_ollama_terminal(model: str, ollama_url: str = "") -> tuple[bool, str]:
+    if os.name == "nt":
+        clean_model = model.strip() if model and model.strip() else ""
+        clean_url = ollama_url.strip() if ollama_url and ollama_url.strip() else ""
+        inner = f"ollama run {clean_model}" if clean_model else "ollama list"
+        ps_cmd = (f"$env:OLLAMA_HOST='{clean_url}'; " if clean_url else "") + inner
+        env_cmd = (f"set OLLAMA_HOST={clean_url} && " if clean_url else "") + inner
+        for binary, argv in (
+            ("wt", ["wt", "powershell", "-NoExit", "-Command", ps_cmd]),
+            ("powershell", ["powershell", "-NoExit", "-Command", ps_cmd]),
+            ("cmd", ["cmd", "/k", env_cmd]),
+        ):
+            if shutil.which(binary):
+                try:
+                    subprocess.Popen(
+                        argv,
+                        creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0x00000010),
+                    )
+                    return True, f"Opened {binary}"
+                except Exception as exc:
+                    return False, f"{binary} failed: {exc}"
+        return False, "No Windows terminal found (tried wt/powershell/cmd)"
+
     safe_model = shlex.quote(model.strip()) if model and model.strip() else ""
     env_prefix = f"OLLAMA_HOST={shlex.quote(ollama_url.strip())} " if ollama_url and ollama_url.strip() else ""
     cmd = f"{env_prefix}ollama run {safe_model}; exec bash" if safe_model else f"{env_prefix}ollama list; exec bash"

@@ -9,6 +9,7 @@ import selectors
 import shutil
 import sqlite3
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -252,6 +253,10 @@ class FleetClient:
         self.store = state_store or FleetStateStore(fleet_config_path=fleet_config_path)
         self.token = token if token is not None else load_node_token(DEFAULT_STATE_DIR)
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        self._health_lock = threading.Lock()
+        self._fail_counts: dict[str, int] = {}
+        self._last_good: dict[str, dict[str, Any]] = {}
+        self._offline_after_fails = 3
 
     def _agent_base(self, node: dict[str, Any]) -> str:
         port = int(node.get("agent_port", 9100))
@@ -319,7 +324,7 @@ class FleetClient:
         except Exception as exc:
             return {"ok": False, "error": f"Unreachable ({type(exc).__name__})"}
 
-    def probe_node(self, node: dict[str, Any], enabled_map: dict[str, bool], timeout: float = 2.0) -> dict[str, Any]:
+    def probe_node(self, node: dict[str, Any], enabled_map: dict[str, bool], timeout: float = 3.5) -> dict[str, Any]:
         nid = node["id"]
         ip = str(node.get("ip", "")).strip()
         base = self._agent_base(node)
@@ -384,9 +389,25 @@ class FleetClient:
                 entry["error"] = f"{entry['error']} (direct Ollama reachable)"
             except Exception:
                 pass
+        # Flap protection (hysteresis): require 3 consecutive failed polls before
+        # dropping a previously-online node to NotAvailable during transient load/ZeroTier jitter.
+        with self._health_lock:
+            if entry["online"]:
+                self._fail_counts[nid] = 0
+                self._last_good[nid] = dict(entry)
+                return entry
+            fails = self._fail_counts.get(nid, 0) + 1
+            self._fail_counts[nid] = fails
+            prev = self._last_good.get(nid)
+            if prev is not None and fails < self._offline_after_fails:
+                cached = dict(prev)
+                cached["enabled_by_user"] = entry["enabled_by_user"]
+                cached["stale"] = True
+                cached["error"] = f"{entry['error']} (retrying {fails}/{self._offline_after_fails})"
+                return cached
         return entry
 
-    def get_all_nodes(self, timeout: float = 2.0) -> list[dict[str, Any]]:
+    def get_all_nodes(self, timeout: float = 3.5) -> list[dict[str, Any]]:
         cfg = load_fleet_config(self.fleet_config_path)
         nodes = cfg.get("nodes", [])
         enabled_map = self.store.read().get("enabled_nodes", {})

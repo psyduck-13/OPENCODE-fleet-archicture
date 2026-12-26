@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import ctypes
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -32,6 +33,25 @@ import time
 import urllib.error
 import urllib.request
 from typing import Any
+
+IS_WINDOWS = os.name == "nt"
+
+
+def _find_ollama_bin() -> str | None:
+    found = shutil.which("ollama")
+    if found:
+        return found
+    if IS_WINDOWS:
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        if local_app:
+            cand = Path(local_app) / "Programs" / "Ollama" / "ollama.exe"
+            if cand.is_file():
+                return str(cand)
+        prog = os.environ.get("ProgramFiles", r"C:\Program Files")
+        cand2 = Path(prog) / "Ollama" / "ollama.exe"
+        if cand2.is_file():
+            return str(cand2)
+    return None
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -61,13 +81,46 @@ def _run_cmd(args: list[str], timeout: float = 8.0) -> tuple[int, str, str]:
 
 
 class SystemMetricsCollector:
-    """Zero-dependency Linux /proc + nvidia-smi metrics collector."""
+    """Zero-dependency Linux /proc + Windows ctypes + nvidia-smi metrics collector."""
 
     def __init__(self) -> None:
         self._prev_cpu: tuple[int, int] | None = None
         self._lock = threading.Lock()
 
+    def _win_cpu_times(self) -> tuple[int, int] | None:
+        try:
+            class _FILETIME(ctypes.Structure):
+                _fields_ = [("dwLowDateTime", ctypes.c_uint32), ("dwHighDateTime", ctypes.c_uint32)]
+
+            def _ft(ft: _FILETIME) -> int:
+                return (ft.dwHighDateTime << 32) | ft.dwLowDateTime
+
+            idle_ft, kernel_ft, user_ft = _FILETIME(), _FILETIME(), _FILETIME()
+            if not ctypes.windll.kernel32.GetSystemTimes(ctypes.byref(idle_ft), ctypes.byref(kernel_ft), ctypes.byref(user_ft)):
+                return None
+            idle = _ft(idle_ft)
+            total = _ft(kernel_ft) + _ft(user_ft)
+            return idle, total
+        except Exception:
+            return None
+
     def cpu_percent(self) -> float:
+        if IS_WINDOWS:
+            sample = self._win_cpu_times()
+            if not sample:
+                return 0.0
+            idle, total = sample
+            with self._lock:
+                if self._prev_cpu is None:
+                    self._prev_cpu = (idle, total)
+                    return 0.0
+                prev_idle, prev_total = self._prev_cpu
+                self._prev_cpu = (idle, total)
+            dt = total - prev_total
+            di = idle - prev_idle
+            if dt <= 0:
+                return 0.0
+            return round(max(0.0, min(100.0, 100.0 * (1.0 - di / dt))), 1)
         try:
             line = Path("/proc/stat").read_text(encoding="utf-8").splitlines()[0]
             parts = [int(x) for x in line.split()[1:8]]
@@ -88,6 +141,34 @@ class SystemMetricsCollector:
             return 0.0
 
     def ram_info(self) -> dict[str, Any]:
+        if IS_WINDOWS:
+            try:
+                class _MEMORYSTATUSEX(ctypes.Structure):
+                    _fields_ = [
+                        ("dwLength", ctypes.c_uint32),
+                        ("dwMemoryLoad", ctypes.c_uint32),
+                        ("ullTotalPhys", ctypes.c_uint64),
+                        ("ullAvailPhys", ctypes.c_uint64),
+                        ("ullTotalPageFile", ctypes.c_uint64),
+                        ("ullAvailPageFile", ctypes.c_uint64),
+                        ("ullTotalVirtual", ctypes.c_uint64),
+                        ("ullAvailVirtual", ctypes.c_uint64),
+                        ("ullAvailExtendedVirtual", ctypes.c_uint64),
+                    ]
+                ms = _MEMORYSTATUSEX()
+                ms.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+                if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms)):
+                    return {"total_gb": 0.0, "used_gb": 0.0, "percent": 0.0}
+                total = int(ms.ullTotalPhys)
+                used = max(0, total - int(ms.ullAvailPhys))
+                pct = round(100.0 * used / total, 1) if total > 0 else 0.0
+                return {
+                    "total_gb": round(total / (1024**3), 2),
+                    "used_gb": round(used / (1024**3), 2),
+                    "percent": pct,
+                }
+            except Exception:
+                return {"total_gb": 0.0, "used_gb": 0.0, "percent": 0.0}
         info: dict[str, int] = {}
         try:
             for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
@@ -111,6 +192,18 @@ class SystemMetricsCollector:
 
     def ollama_process_stats(self) -> dict[str, Any]:
         """Aggregate RSS & CPU% for ollama / llama-server runner processes."""
+        if IS_WINDOWS:
+            rc, out, _ = _run_cmd(["tasklist", "/FI", "IMAGENAME eq ollama.exe", "/FO", "CSV", "/NH"], timeout=2.5)
+            if rc != 0 or not out or "ollama.exe" not in out.lower():
+                return {"cpu_percent": 0.0, "ram_gb": 0.0, "running": False}
+            ram_kb = 0
+            for line in out.splitlines():
+                parts = [p.strip().strip('"') for p in line.split('","')]
+                if len(parts) >= 5 and "ollama" in parts[0].lower():
+                    digits = "".join(ch for ch in parts[4] if ch.isdigit())
+                    if digits:
+                        ram_kb += int(digits)
+            return {"cpu_percent": 0.0, "ram_gb": round(ram_kb / (1024**2), 2), "running": True}
         rc, out, _ = _run_cmd(["ps", "-C", "ollama,ollama_llama_server", "-o", "pcpu=,rss="], timeout=2.5)
         if rc != 0 or not out:
             return {"cpu_percent": 0.0, "ram_gb": 0.0, "running": False}
@@ -273,6 +366,8 @@ class NodeController:
         # Trust live HTTP reachability first so manually started `ollama serve` or user units show RUNNING
         if self._ollama_get("/api/tags", timeout=1.0) is not None:
             return "active"
+        if IS_WINDOWS:
+            return "inactive"
         rc, out, _ = _run_cmd(["systemctl", "is-active", "ollama.service"], timeout=2.5)
         if out in ("active", "activating", "deactivating", "failed"):
             return out
@@ -315,6 +410,8 @@ class NodeController:
     def _systemctl(self, action: str) -> tuple[bool, str]:
         if self.dry_run_systemctl:
             return True, f"dry-run {action}"
+        if IS_WINDOWS:
+            return False, "systemd not available on Windows"
         rc, out, err = _run_cmd(["sudo", "-n", "/usr/bin/systemctl", action, "ollama.service"], timeout=30.0)
         if rc == 0:
             return True, out or f"{action} ok"
@@ -349,21 +446,30 @@ class NodeController:
                     if self._ollama_get("/api/tags", timeout=1.0) is not None:
                         break
                     time.sleep(0.4)
-            # Fallback: spawn `ollama serve` directly if systemd failed or didn't respond
+            # Fallback: spawn `ollama serve` directly if systemd failed or didn't respond (primary path on Windows)
             if (not ok or (not self.dry_run_systemctl and self._ollama_get("/api/tags", timeout=1.0) is None)) and not self.dry_run_systemctl:
-                ollama_bin = shutil.which("ollama")
+                ollama_bin = _find_ollama_bin()
                 if ollama_bin:
                     try:
                         log_dir = Path.home() / ".cache"
                         log_dir.mkdir(parents=True, exist_ok=True)
                         log_fh = (log_dir / "fleet-ollama-serve.log").open("ab")
-                        subprocess.Popen(
-                            [ollama_bin, "serve"],
-                            stdin=subprocess.DEVNULL,
-                            stdout=log_fh,
-                            stderr=log_fh,
-                            start_new_session=True,
-                        )
+                        popen_kw: dict[str, Any] = {
+                            "stdin": subprocess.DEVNULL,
+                            "stdout": log_fh,
+                            "stderr": log_fh,
+                        }
+                        if IS_WINDOWS:
+                            popen_kw["creationflags"] = (
+                                getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+                                | getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+                            )
+                            env = dict(os.environ)
+                            env.setdefault("OLLAMA_HOST", "0.0.0.0:11434")
+                            popen_kw["env"] = env
+                        else:
+                            popen_kw["start_new_session"] = True
+                        subprocess.Popen([ollama_bin, "serve"], **popen_kw)
                         for _ in range(15):
                             if self._ollama_get("/api/tags", timeout=1.0) is not None:
                                 ok, msg = True, "started ollama serve"
@@ -389,8 +495,12 @@ class NodeController:
             self.unload_model(m)
         ok, msg = self._systemctl("stop")
         if not self.dry_run_systemctl:
-            # Also terminate any manually spawned `ollama serve` process
-            _run_cmd(["pkill", "-TERM", "-f", "ollama serve"], timeout=3.0)
+            if IS_WINDOWS:
+                _run_cmd(["taskkill", "/IM", "ollama.exe", "/F", "/T"], timeout=5.0)
+                _run_cmd(["taskkill", "/IM", "ollama app.exe", "/F", "/T"], timeout=5.0)
+            else:
+                # Also terminate any manually spawned `ollama serve` process
+                _run_cmd(["pkill", "-TERM", "-f", "ollama serve"], timeout=3.0)
             time.sleep(0.3)
             still_up = self._ollama_get("/api/tags", timeout=0.8) is not None
             if not still_up:
