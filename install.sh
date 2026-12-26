@@ -226,4 +226,11 @@ case "$MODE" in
     ;;
 esac
 
+# Always ensure GNOME top-bar extension is installed & enabled on GNOME desktops
+if command -v gnome-shell >/dev/null 2>&1 && [[ -f "${DIR}/orchestrator/install-gnome-extension.sh" ]]; then
+  chmod +x "${DIR}/orchestrator/install-gnome-extension.sh"
+  echo "[top-bar] Ensuring GNOME ● Fleet-Control extension is installed & enabled..."
+  "${DIR}/orchestrator/install-gnome-extension.sh" || true
+fi
+
 echo "[ok] Installation fingerprint recorded (${CURRENT_FP:0:12})."

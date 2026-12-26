@@ -181,7 +181,8 @@ EOF
 chmod +x "${HOME}/.local/bin/node-setup"
 
 systemctl --user daemon-reload
-systemctl --user enable --now fleet-node-agent.service
+systemctl --user enable fleet-node-agent.service
+systemctl --user restart fleet-node-agent.service
 
 # Auto-install & enable the native GNOME top-bar `● Fleet-Control` extension when GNOME Shell is present
 if command -v gnome-shell >/dev/null 2>&1 && [[ -x "${REPO_ROOT}/orchestrator/install-gnome-extension.sh" ]]; then
