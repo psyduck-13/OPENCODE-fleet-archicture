@@ -14,6 +14,7 @@ Colors:
 from __future__ import annotations
 
 import math
+import time
 from typing import Any
 
 from PySide6 import QtCore as C, QtGui as G, QtWidgets as W
@@ -79,13 +80,57 @@ class TopologyGraphWidget(W.QFrame):
         self._active_master = "deepseek"
         self._active_mode = "PLAN"
         self._masters_live: dict[str, dict[str, Any]] = {}
+        self._all_nodes: list[dict[str, Any]] = []
         self._nodes: list[dict[str, Any]] = []
+        self._probe_state: dict[str, dict[str, Any]] = {}
         self._phase = 0.0
 
         self._timer = C.QTimer(self)
         self._timer.setInterval(33)  # ~30 FPS
         self._timer.timeout.connect(self._tick)
         self._timer.start()
+
+    def _rebuild_visible_nodes(self) -> None:
+        now = time.monotonic()
+        active_probe_ids = {k for k, v in self._probe_state.items() if now <= float(v.get("until", 0.0))}
+        shown = [
+            n for n in self._all_nodes
+            if _is_involved_online(n) or str(n.get("id", "")) in active_probe_ids
+        ]
+        self._nodes = sorted(shown, key=_node_rank)
+
+    def set_master_probe_state(self, master_id: str, state: str, text: str = "", duration_s: float = 3.2) -> None:
+        mid = str(master_id or "")
+        if not mid:
+            return
+        key = f"master:{mid}"
+        if state == "clear":
+            self._probe_state.pop(key, None)
+        else:
+            until = time.monotonic() + (12.0 if state == "probing" else duration_s)
+            self._probe_state[key] = {"state": state, "text": str(text or ""), "until": until}
+        self.update()
+
+    def set_node_probe_state(self, node_id: str, state: str, text: str = "", duration_s: float = 3.2) -> None:
+        nid = str(node_id or "")
+        if not nid:
+            return
+        if state == "clear":
+            self._probe_state.pop(nid, None)
+        else:
+            until = time.monotonic() + (12.0 if state == "probing" else duration_s)
+            self._probe_state[nid] = {"state": state, "text": str(text or ""), "until": until}
+        self._rebuild_visible_nodes()
+        self.update()
+
+    def _active_probe(self, node_id: str) -> dict[str, Any] | None:
+        st = self._probe_state.get(str(node_id or ""))
+        if not st:
+            return None
+        if time.monotonic() > float(st.get("until", 0.0)):
+            self._probe_state.pop(str(node_id or ""), None)
+            return None
+        return st
 
     def _tick(self) -> None:
         self._phase = (self._phase + 0.018) % 1.0
@@ -102,8 +147,8 @@ class TopologyGraphWidget(W.QFrame):
         self._active_master = active_master
         self._active_mode = active_mode.upper()
         self._masters_live = {m.get("id", ""): (m.get("live_usage") or {}) for m in all_masters}
-        involved = [n for n in nodes if _is_involved_online(n)]
-        self._nodes = sorted(involved, key=_node_rank)
+        self._all_nodes = list(nodes)
+        self._rebuild_visible_nodes()
         self.update()
 
     def _draw_bezier_link(
@@ -255,7 +300,10 @@ class TopologyGraphWidget(W.QFrame):
         # Draw LEFT (Masters) -> CENTER (OpenCode) horizontal Bezier links
         for idx, (mid, label, accent, rect, is_sel) in enumerate(master_rects):
             live = self._masters_live.get(mid) or {}
-            is_streaming = is_sel and bool(live.get("active"))
+            mp = self._active_probe(f"master:{mid}")
+            is_probing = bool(mp and mp.get("state") == "probing")
+            is_streaming = (is_sel and bool(live.get("active"))) or is_probing
+            link_col = "#39FF14" if (mp and mp.get("state") == "pass") else ("#F97316" if (mp and mp.get("state") == "fail") else MASTER_LINK_HEX)
             start = C.QPointF(rect.right(), rect.center().y())
             spread = (idx - (len(master_rects) - 1) / 2.0) * 11.0
             end = C.QPointF(hub_rect.left(), hub_rect.center().y() + spread)
@@ -264,14 +312,18 @@ class TopologyGraphWidget(W.QFrame):
             c2 = C.QPointF(mid_x, end.y())
             self._draw_bezier_link(
                 p, start, c1, c2, end, accent,
-                highlighted=is_sel, streaming=is_streaming,
-                link_hex=MASTER_LINK_HEX,
+                highlighted=is_sel or bool(mp), streaming=is_streaming,
+                link_hex=link_col,
             )
 
         # Draw CENTER (OpenCode) -> RIGHT (Involved Online Nodes) horizontal Bezier links
         for idx, (node, rect) in enumerate(node_rects):
-            busy = bool(node.get("current_user")) and bool(node.get("loaded_models"))
-            col = NODE_COLORS.get(str(node.get("id", "")), "#38BDF8")
+            nid = str(node.get("id", ""))
+            ps = self._active_probe(nid)
+            is_probing = bool(ps and ps.get("state") == "probing")
+            busy = (bool(node.get("current_user")) and bool(node.get("loaded_models"))) or is_probing
+            col = NODE_COLORS.get(nid, "#38BDF8")
+            link_col = "#39FF14" if (ps and ps.get("state") == "pass") else ("#F97316" if (ps and ps.get("state") == "fail") else NODE_LINK_HEX)
             spread = (idx - (len(node_rects) - 1) / 2.0) * 11.0 if len(node_rects) > 1 else 0.0
             start = C.QPointF(hub_rect.right(), hub_rect.center().y() + spread)
             end = C.QPointF(rect.left(), rect.center().y())
@@ -281,14 +333,26 @@ class TopologyGraphWidget(W.QFrame):
             self._draw_bezier_link(
                 p, start, c1, c2, end, col,
                 highlighted=True, streaming=busy,
-                link_hex=NODE_LINK_HEX,
+                link_hex=link_col,
             )
 
         # Draw Master boxes (LEFT)
+        m_blink_on = int(self._phase * 10.0) % 2 == 0
         for mid, label, accent, rect, is_sel in master_rects:
             live = self._masters_live.get(mid) or {}
-            sub = f"{live['rate']:.0f} tok/s" if live.get("rate") else ("active" if is_sel else "standby")
-            self._draw_box(p, rect, label, sub, accent, highlighted=is_sel, is_master=True)
+            mp = self._active_probe(f"master:{mid}")
+            if mp:
+                sub = str(mp.get("text") or mp.get("state") or "")
+            else:
+                sub = f"{live['rate']:.0f} tok/s" if live.get("rate") else ("active" if is_sel else "standby")
+            self._draw_box(p, rect, label, sub, accent, highlighted=is_sel or bool(mp), is_master=True)
+            if mp and mp.get("state") in ("pass", "fail") and m_blink_on:
+                bcol = G.QColor("#39FF14" if mp["state"] == "pass" else "#F97316")
+                fill = G.QColor(bcol)
+                fill.setAlpha(48)
+                p.setBrush(fill)
+                p.setPen(G.QPen(bcol, 2.2))
+                p.drawRoundedRect(rect, 7, 7)
 
         # Draw central OpenCode hub (CENTER)
         mode_colors = {
@@ -326,18 +390,32 @@ class TopologyGraphWidget(W.QFrame):
 
         # Draw Involved Online Worker Node boxes (RIGHT)
         if node_rects:
+            blink_on = int(self._phase * 10.0) % 2 == 0
             for node, rect in node_rects:
+                nid = str(node.get("id", ""))
+                ps = self._active_probe(nid)
                 loaded = node.get("loaded_models") or []
-                name = str(node.get("name") or node.get("id"))
-                dot_col = NODE_COLORS.get(str(node.get("id", "")), "#38BDF8")
-                tok_s = float(node.get("tok_s") or 0.0)
-                if loaded:
+                name = str(node.get("name") or nid)
+                dot_col = "#FACC15" if node.get("stale") else NODE_COLORS.get(nid, "#38BDF8")
+                if ps:
+                    sub = str(ps.get("text") or ps.get("state") or "")
+                elif loaded:
+                    tok_s = float(node.get("tok_s") or 0.0)
                     sub = f"{loaded[0]} · {tok_s:.0f}t/s" if tok_s > 0 else str(loaded[0])
                 elif node.get("ollama_status") == "active":
+                    tok_s = float(node.get("tok_s") or 0.0)
                     sub = f"ON-(idle) · {tok_s:.0f}t/s" if tok_s > 0 else "ON-(idle)"
                 else:
                     sub = "ON-(invoked)"
                 self._draw_box(p, rect, name, sub, dot_col, highlighted=True, is_master=False)
+                # Probe result blink overlay: neon green on pass, orange on fail/no-response
+                if ps and ps.get("state") in ("pass", "fail") and blink_on:
+                    bcol = G.QColor("#39FF14" if ps["state"] == "pass" else "#F97316")
+                    fill = G.QColor(bcol)
+                    fill.setAlpha(48)
+                    p.setBrush(fill)
+                    p.setPen(G.QPen(bcol, 2.2))
+                    p.drawRoundedRect(rect, 7, 7)
         else:
             p.setPen(G.QColor("#64748B"))
             ef = p.font()

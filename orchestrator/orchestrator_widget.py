@@ -427,6 +427,7 @@ class OrchestratorWidget(W.QWidget):
     _snapshot_ready = C.Signal(dict)
     _feedback_ready = C.Signal(str, bool)
     _probe_result_ready = C.Signal(str, bool, str)
+    _node_probe_visual = C.Signal(str, str, str)
 
     def __init__(self, client: FleetClient | None = None, parent=None, show_tray: bool = True):
         super().__init__(parent)
@@ -437,8 +438,18 @@ class OrchestratorWidget(W.QWidget):
         self._codex_cache: dict[str, Any] = {}
         self._show_offline = False
         self._graph_expanded = False
-        self._base_width = 420
+        self._base_width = 464
         self._expanded_width = 708
+        # Sync persisted GUI domains with actual running apps on startup so closed apps reset to OFF after reboot
+        try:
+            saved_domains = self.client.store.read().get("enabled_domains") or {}
+            probed = probe_all_domains(saved_domains)
+            for d in probed:
+                did = d.get("id")
+                if did in ("cad", "blender", "pcb") and saved_domains.get(did) and not d.get("app_running"):
+                    self.client.store.set_domain(did, False)
+        except Exception:
+            pass
 
         self.setWindowTitle("OpenCode Fleet v2 — Orchestrator")
         self.setWindowFlags(C.Qt.FramelessWindowHint | C.Qt.WindowStaysOnTopHint | C.Qt.Window)
@@ -649,6 +660,7 @@ class OrchestratorWidget(W.QWidget):
         self._snapshot_ready.connect(self.apply_snapshot)
         self._feedback_ready.connect(self._show_feedback)
         self._probe_result_ready.connect(self._show_probe_popup)
+        self._node_probe_visual.connect(self.topology_graph.set_node_probe_state)
 
         self._timer = C.QTimer(self)
         self._timer.setInterval(3000)
@@ -693,28 +705,26 @@ class OrchestratorWidget(W.QWidget):
         tray.show()
         return tray
 
-    def _style_domain_btn(self, btn: W.QPushButton, label: str, enabled: bool, status: str) -> None:
-        dot_colors = {
-            "ready": "#22C55E",
-            "starting": "#F59E0B",
-            "no_socket": "#EF4444",
-            "missing": "#DC2626",
-            "stopped": "#64748B",
-        }
-        dot = dot_colors.get(status, "#64748B") if enabled else "#475569"
+    def _style_domain_btn(self, btn: W.QPushButton, label: str, enabled: bool, status: str, app_running: bool = False) -> None:
+        # Exact color contract:
+        #   Green  = MCP online & ready
+        #   Yellow = Application is open, MCP not online yet
+        #   Red    = Enabled but MCP disconnected / app closed
+        #   Gray   = Disabled & app closed
         btn.setText(f"● {label}")
-        if enabled:
-            border = "#22C55E" if status == "ready" else ("#F59E0B" if status == "starting" else ("#EF4444" if status in ("no_socket", "missing") else "#3B82F6"))
-            bg = "#13281A" if status == "ready" else ("#2A2112" if status == "starting" else ("#2A161A" if status in ("no_socket", "missing") else "#1E3A5F"))
-            btn.setStyleSheet(
-                f"QPushButton {{ background: {bg}; border: 1px solid {border}; color: {dot}; border-radius: 6px; padding: 3px 6px; font-size: 10.5px; font-weight: 700; }}"
-                f"QPushButton:hover {{ border-color: #93C5FD; }}"
-            )
+        if status == "ready" and enabled:
+            fg, border, bg, fw = "#22C55E", "#22C55E", "#13281A", "700"
+        elif app_running and status in ("starting", "no_socket", "stopped"):
+            fg, border, bg, fw = "#FACC15", "#EAB308", "#2A2310", "700"
+        elif enabled:
+            # Enabled while disconnected/closed/missing -> Red
+            fg, border, bg, fw = "#EF4444", "#DC2626", "#2A161A", "700"
         else:
-            btn.setStyleSheet(
-                "QPushButton { background: #111822; border: 1px solid #243345; color: #94A3B8; border-radius: 6px; padding: 3px 6px; font-size: 10.5px; font-weight: 600; }"
-                "QPushButton:hover { background: #1B2736; color: #E2E8F0; border-color: #3B82F6; }"
-            )
+            fg, border, bg, fw = "#94A3B8", "#243345", "#111822", "600"
+        btn.setStyleSheet(
+            f"QPushButton {{ background: {bg}; border: 1px solid {border}; color: {fg}; border-radius: 6px; padding: 3px 6px; font-size: 10.5px; font-weight: {fw}; }}"
+            f"QPushButton:hover {{ border-color: #93C5FD; }}"
+        )
 
     def _on_toggle_domain(self, domain_id: str, checked: bool) -> None:
         def _work():
@@ -948,6 +958,8 @@ class OrchestratorWidget(W.QWidget):
 
         def _work():
             if action in ("refresh", "probe"):
+                if action == "probe":
+                    self._node_probe_visual.emit(node_id, "probing", "probing…")
                 if hasattr(self.client, "find_node"):
                     node_cfg = self.client.find_node(node_id)
                     if node_cfg:
@@ -956,24 +968,21 @@ class OrchestratorWidget(W.QWidget):
                         probed = self.client.probe_node(node_cfg, enabled_map, timeout=2.5)
                         rtt_ms = round((time.monotonic() - t0) * 1000, 1)
                         count = len(probed.get("installed_models") or [])
-                        loaded = probed.get("loaded_models") or []
                         online = bool(probed.get("online"))
+                        err_txt = str(probed.get("error") or "")
+                        auth_ok = bool(probed.get("agent_online")) and online
                         status = "online" if online else "offline"
-                        self._feedback_ready.emit(f"{node_id}: {status} · {count} model(s) found", online)
+                        self._feedback_ready.emit(f"{node_id}: {status} · {count} model(s) · {rtt_ms:.0f}ms", online)
                         if action == "probe":
-                            detail = "\n".join([
-                                f"Endpoint: {probed.get('ip') or 'no IP'}",
-                                f"Latency (RTT): {rtt_ms} ms",
-                                f"Node Agent (:9100): {'ONLINE' if probed.get('agent_online') else 'OFFLINE'}",
-                                f"Ollama (:11434): {str(probed.get('ollama_status', 'offline')).upper()}",
-                                f"Installed models: {count}",
-                                f"Loaded model: {loaded[0] if loaded else 'none'}",
-                                f"Orchestrator lock: {'ENGAGED' if probed.get('orchestrator_control_enabled') else 'DISABLED / LOCKED'}",
-                                f"Detail: {probed.get('error') or 'OK'}",
-                            ])
-                            self._probe_result_ready.emit(probed.get("name", node_id), online, detail)
+                            if auth_ok:
+                                self._node_probe_visual.emit(node_id, "pass", f"AUTH OK · {rtt_ms:.0f}ms")
+                            else:
+                                short_err = "HTTP 401" if "401" in err_txt else ("NO RESP" if not online else (err_txt[:16] or "AUTH ERR"))
+                                self._node_probe_visual.emit(node_id, "fail", short_err)
                         self.poll_async()
                         return
+                if action == "probe":
+                    self._node_probe_visual.emit(node_id, "fail", "NO CFG")
                 self._feedback_ready.emit(f"{node_id}: refreshed", True)
                 self.poll_async()
                 return
@@ -1116,7 +1125,7 @@ class OrchestratorWidget(W.QWidget):
                 btn.blockSignals(True)
                 btn.setChecked(en)
                 btn.blockSignals(False)
-            self._style_domain_btn(btn, str(d.get("label") or did.title()), en, st)
+            self._style_domain_btn(btn, str(d.get("label") or did.title()), en, st, bool(d.get("app_running")))
             btn.setToolTip(f"{d.get('label', did)} [{st.upper()}]\n{d.get('detail', '')}")
 
         nodes = list(snap.get("nodes") or [])

@@ -1,0 +1,7 @@
+{
+  "uuid": "fleet-control@opencode-fleet",
+  "name": "Fleet-Control",
+  "description": "Crisp top-bar button for OpenCode Fleet v2 Orchestrator & Worker Node widgets.",
+  "shell-version": ["45", "46", "47", "48", "49", "50"],
+  "version": 1
+}

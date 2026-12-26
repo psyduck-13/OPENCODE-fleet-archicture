@@ -1,28 +1,34 @@
 #!/usr/bin/env python3
-"""Unified single-control launcher for OpenCode Fleet v2 widgets.
+"""Fleet-Control UI v3 — Split Graph + Inspection launcher.
 
-GNOME Shell squashes QSystemTrayIcon pixmaps into a tiny ~22x22 square, so this
-uses a crisp, always-on-top rectangular `Fleet-Control` pill button (~118x30px,
-~3 cm wide) that opens the unified role-aware menu:
-  - node         -> Show Node, Refresh Node, Always on Top, Quit
-  - orchestrator -> Show Orchestrator, Refresh Masters, Always on Top, Quit
-  - both         -> Show Orchestrator, Show Node, Refresh All, Always on Top, Quit
+Everything starts HIDDEN until opened from the GNOME top-bar `● Fleet-Control`
+menu (or fallback `--pill` button when running without the GNOME extension):
+  - Orchestrator -> Graph View (compact detachable Always-on-Top strip)
+                 -> Inspection & Setup (normal resizable window with circular gauges)
+  - Worker Node  -> Graph View (compact detachable Always-on-Top strip)
+                 -> Inspection & Setup (normal window with gauges & TempBar)
 """
 from __future__ import annotations
 
 import argparse
 import os
 from pathlib import Path
+import socket
 import sys
+import threading
 
-from PySide6 import QtCore as C, QtGui as G, QtWidgets as W
+from PySide6 import QtCore as C, QtWidgets as W
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from node.node_graph_window import NodeGraphWindow
 from node.node_widget import NodeWidget
-from orchestrator.orchestrator_widget import OrchestratorWidget
+from orchestrator.orch_graph_window import OrchGraphWindow
+from orchestrator.orch_inspect_window import OrchInspectWindow
+
+IPC_SOCK_PATH = Path.home() / ".cache" / "fleet-control.sock"
 
 
 def detect_installed_mode() -> str:
@@ -36,140 +42,167 @@ def detect_installed_mode() -> str:
     return "node"
 
 
-def _show_widget(w: W.QWidget) -> None:
+def _screen_geo() -> C.QRect:
+    screen = W.QApplication.primaryScreen()
+    return screen.availableGeometry() if screen else C.QRect(0, 0, 1920, 1080)
+
+
+def _toggle_orch_inspect(w: OrchInspectWindow | None) -> None:
+    if w is None:
+        return
+    if w.isVisible():
+        w.slide_up()
+    else:
+        w.slide_down()
+
+
+def _toggle_node_inspect(w: NodeWidget | None) -> None:
+    if w is None:
+        return
+    if w.isVisible():
+        w.slide_up()
+    else:
+        w.slide_down()
+
+
+def _toggle_normal(w: W.QWidget | None) -> None:
+    if w is None:
+        return
+    if w.isVisible():
+        w.hide()
+    else:
+        w.showNormal()
+        w.raise_()
+        w.activateWindow()
+
+
+def _toggle_graph(w: W.QWidget | None, slot: int = 0) -> None:
+    if w is None:
+        return
+    if w.isVisible():
+        w.hide()
+        return
+    geo = _screen_geo()
+    x = geo.right() - w.width() - 14
+    y = geo.top() + 12 + slot * 260
+    w.move(max(geo.left() + 8, x), max(geo.top() + 8, y))
     w.showNormal()
     w.raise_()
     w.activateWindow()
 
 
-class FleetControlPill(W.QWidget):
-    """Draggable ~3 cm wide always-on-top `Fleet-Control` launcher pill button."""
+class _IpcBridge(C.QObject):
+    command = C.Signal(str)
 
-    def __init__(self, accent: str, menu: W.QMenu, on_left_click) -> None:
-        super().__init__()
-        self._menu = menu
-        self._on_left_click = on_left_click
-        self._drag_pos: C.QPoint | None = None
-        self._moved = False
 
-        self.setWindowTitle("Fleet-Control")
-        self.setWindowFlags(C.Qt.FramelessWindowHint | C.Qt.WindowStaysOnTopHint | C.Qt.Window)
-        self.setAttribute(C.Qt.WA_TranslucentBackground, True)
-        self.setFixedSize(124, 32)  # ~3.2 cm wide on standard 96-110 DPI laptop screens
+def _start_ipc_server(bridge: _IpcBridge) -> None:
+    def _serve() -> None:
+        IPC_SOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            IPC_SOCK_PATH.unlink(missing_ok=True)
+        except Exception:
+            pass
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            srv.bind(str(IPC_SOCK_PATH))
+            srv.listen(8)
+            while True:
+                conn, _ = srv.accept()
+                try:
+                    data = conn.recv(256).decode("utf-8", "replace").strip()
+                    if data:
+                        for line in data.splitlines():
+                            if line.strip():
+                                bridge.command.emit(line.strip())
+                finally:
+                    conn.close()
+        except Exception:
+            pass
+        finally:
+            try:
+                srv.close()
+            except Exception:
+                pass
 
-        lay = W.QHBoxLayout(self)
-        lay.setContentsMargins(0, 0, 0, 0)
-        self.pill = W.QFrame()
-        self.pill.setStyleSheet(
-            f"QFrame {{ background: #0E141B; border: 1.5px solid {accent}; border-radius: 15px; }}"
-            f"QFrame:hover {{ background: #162231; }}"
-        )
-        pl = W.QHBoxLayout(self.pill)
-        pl.setContentsMargins(11, 0, 11, 0)
-        pl.setSpacing(6)
-        dot = W.QLabel("●")
-        dot.setStyleSheet(f"color: {accent}; font-size: 11px; background: transparent; border: 0;")
-        txt = W.QLabel("Fleet-Control")
-        txt.setStyleSheet("color: #F8FAFC; font-size: 12px; font-weight: 700; background: transparent; border: 0;")
-        pl.addWidget(dot)
-        pl.addWidget(txt)
-        lay.addWidget(self.pill)
-
-        # Position cleanly near top-right corner of primary screen
-        screen = W.QApplication.primaryScreen()
-        if screen:
-            geo = screen.availableGeometry()
-            self.move(geo.right() - self.width() - 18, geo.top() + 8)
-
-    def mousePressEvent(self, event: G.QMouseEvent) -> None:
-        if event.button() == C.Qt.RightButton:
-            self._menu.exec(event.globalPosition().toPoint())
-            return
-        if event.button() == C.Qt.LeftButton:
-            self._drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
-            self._moved = False
-
-    def mouseMoveEvent(self, event: G.QMouseEvent) -> None:
-        if self._drag_pos is not None and event.buttons() & C.Qt.LeftButton:
-            self._moved = True
-            self.move(event.globalPosition().toPoint() - self._drag_pos)
-
-    def mouseReleaseEvent(self, event: G.QMouseEvent) -> None:
-        if event.button() == C.Qt.LeftButton and not self._moved:
-            self._menu.exec(self.mapToGlobal(C.QPoint(0, self.height() + 4)))
-        self._drag_pos = None
+    threading.Thread(target=_serve, daemon=True).start()
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Unified Fleet-Control Launcher")
+    parser = argparse.ArgumentParser(description="Fleet-Control UI v3 Launcher")
     parser.add_argument("--mode", choices=("auto", "node", "orchestrator", "both"), default="auto")
     parser.add_argument("--agent-url", default=os.environ.get("FLEET_AGENT_URL", "http://127.0.0.1:9100"))
+    parser.add_argument("--no-pill", action="store_true", help="Run headless IPC backend for GNOME top-bar extension")
+    parser.add_argument("--show-graph", action="store_true", help="Open Graph View immediately on launch")
     args = parser.parse_args()
 
     mode = detect_installed_mode() if args.mode == "auto" else args.mode
     app = W.QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
 
-    orch_w: OrchestratorWidget | None = None
-    node_w: NodeWidget | None = None
+    orch_graph: OrchGraphWindow | None = None
+    orch_inspect: OrchInspectWindow | None = None
+    node_graph: NodeGraphWindow | None = None
+    node_inspect: NodeWidget | None = None
 
     if mode in ("orchestrator", "both"):
-        orch_w = OrchestratorWidget(show_tray=False)
+        orch_inspect = OrchInspectWindow(graph_window=None)
+        orch_graph = OrchGraphWindow(
+            on_inspect=lambda: _toggle_orch_inspect(orch_inspect)
+        )
+        orch_graph.attached_child = orch_inspect
+        orch_inspect.graph_win = orch_graph
+        orch_inspect._node_probe_visual.connect(orch_graph.set_node_probe_state)
+        orch_inspect._master_probe_visual.connect(orch_graph.set_master_probe_state)
+
     if mode in ("node", "both"):
-        node_w = NodeWidget(agent_url=args.agent_url, show_tray=False)
+        node_inspect = NodeWidget(agent_url=args.agent_url, show_tray=False)
+        node_inspect.setWindowFlags(C.Qt.FramelessWindowHint | C.Qt.Window)
+        node_inspect.setAttribute(C.Qt.WA_TranslucentBackground, True)
+        node_inspect.setWindowTitle("Fleet-Control — Node Inspection & Setup")
+        node_inspect.pin_btn.hide()
+        node_inspect.graph_btn.hide()
+        # Move the existing live OrchestratorLinksGraph into the detachable NodeGraphWindow
+        node_graph = NodeGraphWindow(
+            node_inspect.orch_graph,
+            on_inspect=lambda: _toggle_node_inspect(node_inspect),
+        )
+        node_graph.attached_child = node_inspect
+        node_inspect.graph_win = node_graph
 
-    accent = "#38BDF8" if mode in ("orchestrator", "both") else "#22C55E"
+    def _handle_ipc(cmd: str) -> None:
+        if cmd in ("toggle_orch_graph", "toggle_orch"):
+            _toggle_graph(orch_graph, slot=0)
+        elif cmd == "toggle_orch_inspect":
+            _toggle_orch_inspect(orch_inspect)
+        elif cmd in ("toggle_node_graph", "toggle_node"):
+            _toggle_graph(node_graph, slot=1 if (orch_graph and orch_graph.isVisible()) else 0)
+        elif cmd == "toggle_node_inspect":
+            _toggle_node_inspect(node_inspect)
+        elif cmd == "show_both":
+            _toggle_graph(orch_graph, slot=0) if (orch_graph and not orch_graph.isVisible()) else None
+            _toggle_graph(node_graph, slot=1) if (node_graph and not node_graph.isVisible()) else None
+        elif cmd == "hide_all":
+            for w in (orch_graph, orch_inspect, node_graph, node_inspect):
+                if w is not None:
+                    w.hide()
+        elif cmd == "refresh_all":
+            if orch_inspect is not None:
+                orch_inspect.on_refresh_master()
+            if node_inspect is not None:
+                node_inspect._on_refresh()
+        elif cmd == "stop_run":
+            if orch_inspect is not None:
+                orch_inspect.on_abort_workflow()
+        elif cmd == "quit":
+            app.quit()
 
-    menu = W.QMenu()
-    menu.setStyleSheet(
-        "QMenu { background: #101824; color: #F1F5F9; border: 1px solid #334155; border-radius: 8px; padding: 4px; }"
-        "QMenu::item { padding: 6px 14px; border-radius: 5px; font-size: 12px; }"
-        "QMenu::item:selected { background: #2563EB; color: #FFFFFF; }"
-    )
+    ipc = _IpcBridge()
+    ipc.command.connect(_handle_ipc)
+    _start_ipc_server(ipc)
 
-    if orch_w is not None:
-        menu.addAction("Show Orchestrator").triggered.connect(lambda: _show_widget(orch_w))
-    if node_w is not None:
-        menu.addAction("Show Node").triggered.connect(lambda: _show_widget(node_w))
-
-    menu.addSeparator()
-
-    if mode == "both":
-        menu.addAction("Refresh All").triggered.connect(lambda: (orch_w.on_refresh_master(), node_w._on_refresh()))
-    elif orch_w is not None:
-        menu.addAction("Refresh Masters").triggered.connect(orch_w.on_refresh_master)
-    elif node_w is not None:
-        menu.addAction("Refresh Node").triggered.connect(node_w._on_refresh)
-
-    act_pin = menu.addAction("Always on Top")
-    act_pin.setCheckable(True)
-    act_pin.setChecked(True)
-
-    def _set_all_pin(checked: bool) -> None:
-        if orch_w is not None:
-            orch_w.pin_btn.setChecked(checked)
-            orch_w._on_toggle_pin()
-        if node_w is not None:
-            node_w.pin_btn.setChecked(checked)
-            node_w._on_toggle_pin()
-
-    act_pin.triggered.connect(_set_all_pin)
-    menu.addSeparator()
-    menu.addAction("Quit").triggered.connect(app.quit)
-
-    pill = FleetControlPill(accent, menu, None)
-    pill.show()
-
-    # Show widgets neatly side-by-side when both are enabled
-    if orch_w is not None and node_w is not None:
-        orch_w.move(80, 70)
-        node_w.move(520, 70)
-        orch_w.show()
-        node_w.show()
-    elif orch_w is not None:
-        orch_w.show()
-    elif node_w is not None:
-        node_w.show()
+    # Everything starts HIDDEN unless explicitly asked via --show-graph
+    if args.show_graph:
+        _toggle_graph(orch_graph or node_graph, slot=0)
 
     return app.exec()
 

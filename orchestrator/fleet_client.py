@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import selectors
 import shutil
+import socket
 import sqlite3
 import subprocess
 import threading
@@ -257,14 +258,25 @@ class FleetClient:
         self._fail_counts: dict[str, int] = {}
         self._last_good: dict[str, dict[str, Any]] = {}
         self._offline_after_fails = 3
+        self._discovered_nodes: dict[str, dict[str, Any]] = {}
+        self._last_discovery_at = 0.0
 
     def _agent_base(self, node: dict[str, Any]) -> str:
         port = int(node.get("agent_port", 9100))
         ip = "127.0.0.1" if node.get("is_local") else str(node.get("ip", "")).strip()
         return f"http://{ip}:{port}" if ip else ""
 
+    def _local_orch_name(self) -> str:
+        try:
+            for n in load_fleet_config(self.fleet_config_path).get("nodes", []):
+                if n.get("is_local") and n.get("name"):
+                    return str(n["name"])
+        except Exception:
+            pass
+        return socket.gethostname()
+
     def _http(self, url: str, method: str = "GET", payload: dict[str, Any] | None = None, timeout: float = 3.0) -> dict[str, Any]:
-        headers: dict[str, str] = {}
+        headers: dict[str, str] = {"X-Fleet-Orchestrator": self._local_orch_name()}
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
         data = None
@@ -324,7 +336,7 @@ class FleetClient:
         except Exception as exc:
             return {"ok": False, "error": f"Unreachable ({type(exc).__name__})"}
 
-    def probe_node(self, node: dict[str, Any], enabled_map: dict[str, bool], timeout: float = 3.5) -> dict[str, Any]:
+    def probe_node(self, node: dict[str, Any], enabled_map: dict[str, bool], timeout: float = 3.5, is_probe: bool = False) -> dict[str, Any]:
         nid = node["id"]
         ip = str(node.get("ip", "")).strip()
         base = self._agent_base(node)
@@ -353,10 +365,13 @@ class FleetClient:
             entry["error"] = "No ZeroTier IP assigned"
             return entry
         try:
-            data = self._http(f"{base}/v1/status?peers=0", timeout=timeout)
+            qs = "peers=0&probe=1" if is_probe else "peers=0"
+            data = self._http(f"{base}/v1/status?{qs}", timeout=timeout)
             ollama = data.get("ollama") or {}
             claim = data.get("active_claim") or {}
+            live_name = str(data.get("node_name") or "").strip()
             entry.update({
+                "name": live_name or entry["name"],
                 "online": True,
                 "agent_online": True,
                 "orchestrator_control_enabled": bool(data.get("orchestrator_control_enabled", True)),
@@ -407,9 +422,72 @@ class FleetClient:
                 return cached
         return entry
 
+    def _discover_new_nodes(self, subnet: str, known_ips: set[str], agent_port: int = 9100, ollama_port: int = 11434) -> list[dict[str, Any]]:
+        """Auto-discover any other ZeroTier device running node_agent on :9100 (no sudo needed)."""
+        now = time.monotonic()
+        with self._health_lock:
+            if (now - self._last_discovery_at) < 20.0:
+                return [n for ip, n in self._discovered_nodes.items() if ip not in known_ips]
+            self._last_discovery_at = now
+
+        prefix = ".".join(subnet.split("/")[0].split(".")[:3]) + "." if "." in subnet else ""
+        if not prefix:
+            return []
+
+        cand_ips: list[str] = []
+        try:
+            cmd = ["arp", "-a"] if os.name == "nt" else ["ip", "-4", "neigh", "show"]
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1.5)
+            for line in (proc.stdout or "").splitlines():
+                if "FAILED" in line.upper():
+                    continue
+                for tok in line.replace("(", " ").replace(")", " ").split():
+                    if tok.startswith(prefix) and tok not in known_ips and tok not in cand_ips:
+                        cand_ips.append(tok)
+        except Exception:
+            return []
+
+        def _check_health(ip: str) -> dict[str, Any] | None:
+            try:
+                with self._opener.open(f"http://{ip}:{agent_port}/health", timeout=0.55) as resp:
+                    if resp.status != 200:
+                        return None
+                    data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                    if not data.get("ok"):
+                        return None
+                    nid = str(data.get("node_id") or f"zt-{ip.split('.')[-1]}").strip()
+                    return {
+                        "id": nid,
+                        "name": ip,  # replaced immediately by live node_name from /v1/status
+                        "ip": ip,
+                        "agent_port": agent_port,
+                        "ollama_port": ollama_port,
+                        "is_local": False,
+                        "role": "worker",
+                        "enabled": False,
+                        "auto_discovered": True,
+                    }
+            except Exception:
+                return None
+
+        if cand_ips:
+            with ThreadPoolExecutor(max_workers=min(8, len(cand_ips))) as pool:
+                for res in pool.map(_check_health, cand_ips):
+                    if res:
+                        with self._health_lock:
+                            self._discovered_nodes[res["ip"]] = res
+        with self._health_lock:
+            return [n for ip, n in self._discovered_nodes.items() if ip not in known_ips]
+
     def get_all_nodes(self, timeout: float = 3.5) -> list[dict[str, Any]]:
         cfg = load_fleet_config(self.fleet_config_path)
-        nodes = cfg.get("nodes", [])
+        nodes = list(cfg.get("nodes", []))
+        known_ips = {str(n.get("ip", "")).strip() for n in nodes if n.get("ip")}
+        subnet = str(cfg.get("zerotier_subnet") or "10.206.180.0/24")
+        agent_port = int(cfg.get("node_agent_port", 9100))
+        ollama_port = int(cfg.get("ollama_port", 11434))
+        for dnode in self._discover_new_nodes(subnet, known_ips, agent_port, ollama_port):
+            nodes.append(dnode)
         enabled_map = self.store.read().get("enabled_nodes", {})
         if not nodes:
             return []

@@ -315,6 +315,86 @@ class NodeController:
         self.orchestrator_control_enabled: bool = bool(saved.get("orchestrator_control_enabled", True))
         self.active_claim: dict[str, Any] | None = saved.get("active_claim") or None
         self._peers_cache: tuple[float, list[dict[str, Any]]] = (0.0, [])
+        self._orchestrators: dict[str, dict[str, Any]] = {}
+
+    def record_orchestrator(self, ip: str, name: str = "", action: str = "poll") -> None:
+        clean_ip = str(ip or "").strip()
+        is_loopback = not clean_ip or clean_ip in ("127.0.0.1", "::1", "localhost") or clean_ip.startswith("::ffff:127.")
+        # Ignore routine loopback status polls from the local node widget itself,
+        # but DO record deliberate orchestrator actions (probe/claim/start/stop/load/unload)
+        if is_loopback and action == "poll":
+            return
+        if is_loopback and not name:
+            return
+        if clean_ip.startswith("::ffff:"):
+            clean_ip = clean_ip.split("::ffff:", 1)[1]
+        now = time.time()
+        resolved_name = ""
+        try:
+            for n in load_fleet_config(self.fleet_config_path).get("nodes", []):
+                if str(n.get("ip", "")).strip() == clean_ip and n.get("name"):
+                    resolved_name = str(n["name"])
+                    break
+        except Exception:
+            pass
+        if not resolved_name:
+            resolved_name = str(name or "").strip()
+        with self._lock:
+            entry = self._orchestrators.get(clean_ip) or {
+                "ip": clean_ip,
+                "name": resolved_name or clean_ip,
+                "requests": 0,
+                "last_action": action,
+                "last_action_at": 0.0,
+                "last_seen": now,
+            }
+            if resolved_name:
+                entry["name"] = resolved_name
+            entry["last_seen"] = now
+            entry["requests"] = int(entry.get("requests", 0)) + 1
+            if action != "poll":
+                entry["last_action"] = action
+                entry["last_action_at"] = now
+                if action == "probe":
+                    entry["last_probe_at"] = now
+            elif not entry.get("last_action"):
+                entry["last_action"] = "poll"
+            self._orchestrators[clean_ip] = entry
+            # Prune stale orchestrators (>60s)
+            stale = [k for k, v in self._orchestrators.items() if (now - float(v.get("last_seen", 0.0))) > 60.0]
+            for k in stale:
+                self._orchestrators.pop(k, None)
+
+    def connected_orchestrators(self) -> list[dict[str, Any]]:
+        now = time.time()
+        claim = self.active_claim or {}
+        claim_ip = str(claim.get("ip") or "").strip()
+        claim_user = str(claim.get("user") or "").strip()
+        claim_task = str(claim.get("task") or "").strip()
+        out: list[dict[str, Any]] = []
+        with self._lock:
+            stale = [k for k, v in self._orchestrators.items() if (now - float(v.get("last_seen", 0.0))) > 60.0]
+            for k in stale:
+                self._orchestrators.pop(k, None)
+            for ip, v in self._orchestrators.items():
+                ago = max(0.0, now - float(v.get("last_seen", now)))
+                claimed = bool(claim_ip and claim_ip == ip)
+                probing = (now - float(v.get("last_probe_at", 0.0))) < 4.0
+                recent_action = (now - float(v.get("last_action_at", 0.0))) < 12.0 and v.get("last_action") not in ("poll", "release")
+                out.append({
+                    "ip": ip,
+                    "name": str(v.get("name") or claim_user or ip),
+                    "last_seen": float(v.get("last_seen", now)),
+                    "ago_s": round(ago, 1),
+                    "last_action": str(v.get("last_action") or "poll"),
+                    "requests": int(v.get("requests", 0)),
+                    "claimed": claimed,
+                    "probing": probing,
+                    "task": claim_task if claimed else "",
+                    "active": claimed or probing or recent_action,
+                })
+        out.sort(key=lambda x: (0 if x["active"] else 1, x["ago_s"], x["name"].lower()))
+        return out
 
     def _persist_local(self) -> None:
         atomic_write_json(
@@ -591,6 +671,7 @@ class NodeController:
                 "loaded_models": loaded,
             },
             "metrics": self.metrics.collect(),
+            "orchestrators": self.connected_orchestrators(),
             "peers": self.probe_peers() if include_peers else [],
         }
 
@@ -644,6 +725,9 @@ def make_handler(ctrl: NodeController):
                 self._send_json(401, {"ok": False, "error": "Unauthorized"})
                 return
             if path == "/v1/status":
+                peer_ip = self.client_address[0] if self.client_address else ""
+                act = "probe" if "probe=1" in self.path else "poll"
+                ctrl.record_orchestrator(peer_ip, self.headers.get("X-Fleet-Orchestrator", ""), action=act)
                 include_peers = "peers=0" not in self.path
                 self._send_json(200, ctrl.status_snapshot(include_peers=include_peers))
                 return
@@ -670,17 +754,23 @@ def make_handler(ctrl: NodeController):
 
             if path == "/v1/claim":
                 peer_ip = self.client_address[0] if self.client_address else ""
+                orch_name = self.headers.get("X-Fleet-Orchestrator", "") or str(body.get("user", "orchestrator"))
+                ctrl.record_orchestrator(peer_ip, orch_name, action="claim")
                 res = ctrl.claim(str(body.get("user", "orchestrator")), str(body.get("task", "")), str(body.get("ip") or peer_ip))
                 self._send_json(200 if res["ok"] else 403, res)
                 return
 
             if path == "/v1/release":
+                peer_ip = self.client_address[0] if self.client_address else ""
+                ctrl.record_orchestrator(peer_ip, self.headers.get("X-Fleet-Orchestrator", ""), action="release")
                 self._send_json(200, ctrl.release())
                 return
 
             if path == "/v1/ollama/start":
                 if not self._require_orch_enabled():
                     return
+                peer_ip = self.client_address[0] if self.client_address else ""
+                ctrl.record_orchestrator(peer_ip, self.headers.get("X-Fleet-Orchestrator", ""), action="start")
                 res = ctrl.start_ollama(body.get("model"))
                 self._send_json(200 if res["ok"] else 500, res)
                 return
@@ -688,6 +778,8 @@ def make_handler(ctrl: NodeController):
             if path == "/v1/ollama/stop":
                 if not self._require_orch_enabled():
                     return
+                peer_ip = self.client_address[0] if self.client_address else ""
+                ctrl.record_orchestrator(peer_ip, self.headers.get("X-Fleet-Orchestrator", ""), action="stop")
                 res = ctrl.stop_ollama()
                 self._send_json(200 if res["ok"] else 500, res)
                 return
@@ -695,6 +787,8 @@ def make_handler(ctrl: NodeController):
             if path == "/v1/ollama/model":
                 if not self._require_orch_enabled():
                     return
+                peer_ip = self.client_address[0] if self.client_address else ""
+                ctrl.record_orchestrator(peer_ip, self.headers.get("X-Fleet-Orchestrator", ""), action="load")
                 ok, msg = ctrl.load_model(str(body.get("model", "")))
                 self._send_json(200 if ok else 500, {"ok": ok, "message": msg if ok else "", "error": "" if ok else msg})
                 return
@@ -702,6 +796,8 @@ def make_handler(ctrl: NodeController):
             if path == "/v1/ollama/unload":
                 if not self._require_orch_enabled():
                     return
+                peer_ip = self.client_address[0] if self.client_address else ""
+                ctrl.record_orchestrator(peer_ip, self.headers.get("X-Fleet-Orchestrator", ""), action="unload")
                 target = str(body.get("model", "")).strip()
                 if target:
                     ok, msg = ctrl.unload_model(target)

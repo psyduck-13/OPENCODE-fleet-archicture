@@ -131,6 +131,176 @@ def _launch_ollama_terminal(model: str, ollama_url: str = "") -> tuple[bool, str
     return False, "No terminal emulator found (tried ptyxis/gnome-terminal/x-terminal-emulator/konsole/xfce4-terminal/xterm)"
 
 
+class OrchestratorLinksGraph(W.QFrame):
+    """Compact live animated Bezier graph showing all Orchestrators connected to this node."""
+
+    _ORCH_COLORS = ("#38BDF8", "#91CF42", "#A78BFA", "#F59E0B", "#EC4899")
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("card")
+        self.setMinimumHeight(112)
+        self.setMaximumHeight(168)
+        self._node_name = "This Node"
+        self._node_sub = "idle"
+        self._orchs: list[dict[str, Any]] = []
+        self._phase = 0.0
+        self._timer = C.QTimer(self)
+        self._timer.setInterval(33)
+        self._timer.timeout.connect(self._tick)
+        self._timer.start()
+
+    def _tick(self) -> None:
+        self._phase = (self._phase + 0.022) % 1.0
+        if self.isVisible():
+            self.update()
+
+    def update_state(self, node_name: str, node_sub: str, orchestrators: list[dict[str, Any]]) -> None:
+        self._node_name = str(node_name or "This Node")
+        self._node_sub = str(node_sub or "idle")
+        self._orchs = list(orchestrators or [])
+        self.update()
+
+    @staticmethod
+    def _bezier(p0: C.QPointF, p1: C.QPointF, p2: C.QPointF, p3: C.QPointF, t: float) -> C.QPointF:
+        mt = 1.0 - t
+        return C.QPointF(
+            mt**3 * p0.x() + 3 * mt**2 * t * p1.x() + 3 * mt * t**2 * p2.x() + t**3 * p3.x(),
+            mt**3 * p0.y() + 3 * mt**2 * t * p1.y() + 3 * mt * t**2 * p2.y() + t**3 * p3.y(),
+        )
+
+    def paintEvent(self, event) -> None:
+        p = G.QPainter(self)
+        p.setRenderHint(G.QPainter.Antialiasing)
+        w, h = float(self.width()), float(self.height())
+
+        # Header
+        hf = p.font()
+        hf.setPointSize(8)
+        hf.setBold(True)
+        p.setFont(hf)
+        p.setPen(G.QColor("#94A3B8"))
+        count = len(self._orchs)
+        p.drawText(C.QRectF(6, 4, w - 12, 13), C.Qt.AlignCenter, f"CONNECTED ORCHESTRATORS ({count})")
+
+        top_y = 22.0
+        bot_y = h - 8.0
+        inner_h = max(60.0, bot_y - top_y)
+        cy = top_y + inner_h / 2.0
+
+        pad_x = 8.0
+        box_w = min(132.0, (w - 58.0) / 2.0)
+        node_h = 38.0
+        node_rect = C.QRectF(w - pad_x - box_w, cy - node_h / 2.0, box_w, node_h)
+
+        # Build left orchestrator boxes
+        shown = self._orchs[:4]
+        orch_rects: list[tuple[dict[str, Any], C.QRectF, str]] = []
+        if shown:
+            n = len(shown)
+            gap = 6.0
+            oh = min(32.0, max(24.0, (inner_h - gap * max(0, n - 1)) / n))
+            tot_h = n * oh + max(0, n - 1) * gap
+            oy = cy - tot_h / 2.0
+            for idx, o in enumerate(shown):
+                orch_rects.append((o, C.QRectF(pad_x, oy, box_w, oh), self._ORCH_COLORS[idx % len(self._ORCH_COLORS)]))
+                oy += oh + gap
+
+        # Draw Bezier links (neon green) + live transfer particles when active
+        for idx, (o, rect, col_hex) in enumerate(orch_rects):
+            active = bool(o.get("active"))
+            start = C.QPointF(rect.right(), rect.center().y())
+            spread = (idx - (len(orch_rects) - 1) / 2.0) * 9.0 if len(orch_rects) > 1 else 0.0
+            end = C.QPointF(node_rect.left(), node_rect.center().y() + spread)
+            mx = (start.x() + end.x()) / 2.0
+            c1, c2 = C.QPointF(mx, start.y()), C.QPointF(mx, end.y())
+            path = G.QPainterPath(start)
+            path.cubicTo(c1, c2, end)
+            base_col = G.QColor("#39FF14")
+            part_col = G.QColor(col_hex)
+            glow = G.QColor(base_col)
+            glow.setAlpha(60 if active else 30)
+            p.setBrush(C.Qt.NoBrush)
+            p.setPen(G.QPen(glow, 4.6 if active else 3.2, C.Qt.SolidLine, C.Qt.RoundCap))
+            p.drawPath(path)
+            p.setPen(G.QPen(base_col if active else G.QColor(57, 255, 20, 120), 1.9 if active else 1.2, C.Qt.SolidLine, C.Qt.RoundCap))
+            p.drawPath(path)
+            if active:
+                p.setPen(C.Qt.NoPen)
+                for k in range(3):
+                    t = (self._phase + k / 3.0) % 1.0
+                    pt = self._bezier(start, c1, c2, end, t)
+                    p.setBrush(G.QColor(255, 255, 255, 230))
+                    p.drawEllipse(pt, 2.7, 2.7)
+                    p.setBrush(part_col)
+                    p.drawEllipse(pt, 1.9, 1.9)
+
+        # Draw orchestrator boxes (left)
+        any_probing = any(bool(o.get("probing")) for o in shown)
+        blink_on = int(self._phase * 10.0) % 2 == 0
+        if orch_rects:
+            for o, rect, col_hex in orch_rects:
+                active = bool(o.get("active"))
+                probing = bool(o.get("probing"))
+                p.setBrush(G.QColor("#13281A" if active else "#111A26"))
+                p.setPen(G.QPen(G.QColor("#39FF14" if active else "#2F6F31"), 1.8 if probing else (1.5 if active else 1.0)))
+                p.drawRoundedRect(rect, 6, 6)
+                p.setPen(C.Qt.NoPen)
+                p.setBrush(G.QColor(col_hex))
+                p.drawEllipse(C.QPointF(rect.left() + 8, rect.center().y()), 3.4, 3.4)
+                tw = max(20.0, rect.width() - 18.0)
+                f1 = p.font()
+                f1.setPointSize(9)
+                f1.setBold(True)
+                p.setFont(f1)
+                p.setPen(G.QColor("#F8FAFC"))
+                title = p.fontMetrics().elidedText(str(o.get("name") or o.get("ip")), C.Qt.ElideRight, int(tw))
+                p.drawText(C.QRectF(rect.left() + 15, rect.top() + 1, tw, rect.height() * 0.54), C.Qt.AlignVCenter | C.Qt.AlignLeft, title)
+                f2 = p.font()
+                f2.setPointSize(7)
+                f2.setBold(False)
+                p.setFont(f2)
+                p.setPen(G.QColor("#39FF14" if probing else ("#86EFAC" if active else "#94A3B8")))
+                sub_txt = "PROBE · AUTH OK" if probing else str(o.get("task") or ("ACTIVE" if active else f"{o.get('last_action', 'poll')} · {int(o.get('ago_s', 0))}s"))
+                sub = p.fontMetrics().elidedText(sub_txt, C.Qt.ElideRight, int(tw))
+                p.drawText(C.QRectF(rect.left() + 15, rect.top() + rect.height() * 0.5, tw, rect.height() * 0.45), C.Qt.AlignVCenter | C.Qt.AlignLeft, sub)
+        else:
+            f0 = p.font()
+            f0.setPointSize(8)
+            f0.setBold(False)
+            p.setFont(f0)
+            p.setPen(G.QColor("#64748B"))
+            p.drawText(C.QRectF(pad_x, cy - 16, box_w, 32), C.Qt.AlignCenter | C.Qt.TextWordWrap, "No orchestrators\nconnected")
+
+        # Draw local node box (right)
+        p.setBrush(G.QColor("#162232"))
+        p.setPen(G.QPen(G.QColor("#60A5FA"), 1.6))
+        p.drawRoundedRect(node_rect, 7, 7)
+        if any_probing and blink_on:
+            fill = G.QColor("#39FF14")
+            fill.setAlpha(48)
+            p.setBrush(fill)
+            p.setPen(G.QPen(G.QColor("#39FF14"), 2.2))
+            p.drawRoundedRect(node_rect, 7, 7)
+        p.setPen(C.Qt.NoPen)
+        p.setBrush(G.QColor("#22C55E"))
+        p.drawEllipse(C.QPointF(node_rect.left() + 8, node_rect.center().y()), 3.5, 3.5)
+        ntw = max(20.0, node_rect.width() - 18.0)
+        nf1 = p.font()
+        nf1.setPointSize(9)
+        nf1.setBold(True)
+        p.setFont(nf1)
+        p.setPen(G.QColor("#F8FAFC"))
+        p.drawText(C.QRectF(node_rect.left() + 15, node_rect.top() + 3, ntw, 16), C.Qt.AlignVCenter | C.Qt.AlignLeft, p.fontMetrics().elidedText(self._node_name, C.Qt.ElideRight, int(ntw)))
+        nf2 = p.font()
+        nf2.setPointSize(7)
+        nf2.setBold(False)
+        p.setFont(nf2)
+        p.setPen(G.QColor("#93C5FD"))
+        p.drawText(C.QRectF(node_rect.left() + 15, node_rect.top() + 19, ntw, 15), C.Qt.AlignVCenter | C.Qt.AlignLeft, p.fontMetrics().elidedText(self._node_sub, C.Qt.ElideRight, int(ntw)))
+        p.end()
+
+
 class RadialGauge(W.QWidget):
     """Circular speedometer-style gauge for CPU, GPU, or RAM."""
 
@@ -323,6 +493,8 @@ class NodeWidget(W.QWidget):
         self._last_models: list[str] = []
         self._last_loaded: str = ""
         self._pending_until = 0.0
+        self._slide_anim: C.QPropertyAnimation | None = None
+        self.graph_win: W.QWidget | None = None
         self._pending_color = "#38BDF8"
         self._orch_enabled = True
         self._ollama_url = "http://127.0.0.1:11434"
@@ -330,7 +502,7 @@ class NodeWidget(W.QWidget):
         self.setWindowTitle("Fleet Node Monitor")
         self.setWindowFlags(C.Qt.FramelessWindowHint | C.Qt.WindowStaysOnTopHint | C.Qt.Window)
         self.setAttribute(C.Qt.WA_TranslucentBackground, True)
-        self.setFixedWidth(332)
+        self.setFixedWidth(376)
         self.setStyleSheet(NODE_STYLE)
         self._tray = self._setup_tray() if show_tray else None
 
@@ -354,6 +526,13 @@ class NodeWidget(W.QWidget):
         self.status_badge.setStyleSheet("background: #7F1D1D; color: #FEE2E2; border-radius: 5px; padding: 2px 6px; font-size: 9.5px; font-weight: 700;")
         header.addWidget(self.status_badge)
         header.addStretch(1)
+        self.graph_btn = W.QPushButton("Graph ▾")
+        self.graph_btn.setObjectName("headerBtn")
+        self.graph_btn.setCheckable(True)
+        self.graph_btn.setChecked(False)
+        self.graph_btn.setToolTip("Expand/collapse live connected orchestrators graph")
+        self.graph_btn.clicked.connect(self._on_toggle_graph)
+        header.addWidget(self.graph_btn)
         self.refresh_btn = W.QPushButton("↻")
         self.refresh_btn.setObjectName("headerBtn")
         self.refresh_btn.setToolTip("Check availability & refresh installed models")
@@ -377,6 +556,11 @@ class NodeWidget(W.QWidget):
         close_btn.clicked.connect(self.hide)
         header.addWidget(close_btn)
         layout.addLayout(header)
+
+        # Collapsible live Connected Orchestrators topology graph
+        self.orch_graph = OrchestratorLinksGraph()
+        self.orch_graph.hide()
+        layout.addWidget(self.orch_graph)
 
         # Speedometer Gauges + Vertical Red Temp Bar
         gauge_card = W.QFrame()
@@ -525,6 +709,53 @@ class NodeWidget(W.QWidget):
         tray.activated.connect(lambda reason: (self.hide() if self.isVisible() else (self.showNormal(), self.raise_(), self.activateWindow())) if reason == W.QSystemTrayIcon.Trigger else None)
         tray.show()
         return tray
+
+    def _anchor_pos(self) -> C.QPoint:
+        if self.graph_win is not None and self.graph_win.isVisible():
+            return C.QPoint(self.graph_win.x(), self.graph_win.y() + self.graph_win.height() - 2)
+        screen = W.QApplication.primaryScreen()
+        geo = screen.availableGeometry() if screen else C.QRect(0, 0, 1920, 1080)
+        return C.QPoint(geo.right() - self.width() - 14, geo.top() + 12)
+
+    def slide_down(self) -> None:
+        self.adjustSize()
+        target = self._anchor_pos()
+        start = C.QPoint(target.x(), target.y() - 32)
+        if self._slide_anim and self._slide_anim.state() == C.QAbstractAnimation.Running:
+            self._slide_anim.stop()
+        self.move(start)
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+        anim = C.QPropertyAnimation(self, b"pos", self)
+        anim.setDuration(220)
+        anim.setStartValue(start)
+        anim.setEndValue(target)
+        anim.setEasingCurve(C.QEasingCurve.OutCubic)
+        self._slide_anim = anim
+        anim.start()
+
+    def slide_up(self) -> None:
+        if not self.isVisible():
+            return
+        start = self.pos()
+        end = C.QPoint(start.x(), start.y() - 32)
+        if self._slide_anim and self._slide_anim.state() == C.QAbstractAnimation.Running:
+            self._slide_anim.stop()
+        anim = C.QPropertyAnimation(self, b"pos", self)
+        anim.setDuration(190)
+        anim.setStartValue(start)
+        anim.setEndValue(end)
+        anim.setEasingCurve(C.QEasingCurve.InCubic)
+        anim.finished.connect(self.hide)
+        self._slide_anim = anim
+        anim.start()
+
+    def _on_toggle_graph(self) -> None:
+        expand = self.graph_btn.isChecked()
+        self.graph_btn.setText("Graph ▴" if expand else "Graph ▾")
+        self.orch_graph.setVisible(expand)
+        self.adjustSize()
 
     def _style_pin_btn(self, on_top: bool) -> None:
         if on_top:
@@ -750,6 +981,11 @@ class NodeWidget(W.QWidget):
         if temp_c is None and isinstance(gpu.get("temp_c"), (int, float)):
             temp_c = gpu["temp_c"]
         self.temp_bar.set_temp(temp_c)
+
+        # Update connected orchestrators graph
+        orchs = snap.get("orchestrators") or []
+        node_sub = str(loaded[0]) if loaded else ("ON-(idle)" if svc == "active" else "ON-(invoked)")
+        self.orch_graph.update_state(str(snap.get("node_name") or "This Node"), node_sub, orchs)
 
         if time.monotonic() >= self._pending_until:
             if busy and loaded:
