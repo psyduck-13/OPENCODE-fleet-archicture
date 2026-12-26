@@ -197,7 +197,14 @@ EOF
 chmod +x "${HOME}/.local/bin/fleet-ui"
 systemctl --user daemon-reload
 
+# Auto-install & enable the native GNOME top-bar `● Fleet-Control` extension when GNOME Shell is present
+if command -v gnome-shell >/dev/null 2>&1 && [[ -x "${REPO_ROOT}/orchestrator/install-gnome-extension.sh" ]]; then
+  echo "  Installing GNOME top-bar Fleet-Control extension..."
+  "${REPO_ROOT}/orchestrator/install-gnome-extension.sh" || true
+fi
+
 echo "[5/5] Orchestrator setup complete!"
 echo "  • Only remaining manual step: run 'opencode auth login' for NVIDIA Nemotron and/or OpenAI API keys."
-echo "  • Launch Orchestrator Widget: fleet-ui"
-echo "  • Launch OpenCode: opencode  (press Tab to switch between fleet-plan / fleet-execute / fleet-analyze)"
+echo "  • Launch Fleet-Control backend: fleet-ui --no-pill"
+echo "  • Top-bar button: ● Fleet-Control (log out/in once on Wayland if newly installed)"
+echo "  • Launch OpenCode: opencode  (press Tab to switch between fleet-plan / fleet-execute / fleet-analyze / fleet-fast)"
