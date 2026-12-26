@@ -183,6 +183,12 @@ chmod +x "${HOME}/.local/bin/node-setup"
 systemctl --user daemon-reload
 systemctl --user enable --now fleet-node-agent.service
 
+# Auto-install & enable the native GNOME top-bar `● Fleet-Control` extension when GNOME Shell is present
+if command -v gnome-shell >/dev/null 2>&1 && [[ -x "${REPO_ROOT}/orchestrator/install-gnome-extension.sh" ]]; then
+  echo "  Installing GNOME top-bar Fleet-Control extension..."
+  "${REPO_ROOT}/orchestrator/install-gnome-extension.sh" || true
+fi
+
 if [[ "$PULL_MODELS" -eq 1 ]]; then
   echo "[6/6] Pulling default Ollama models..."
   for m in "${MODELS[@]}"; do

@@ -10,7 +10,8 @@ import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
 const SOCK_PATH = GLib.build_filenamev([GLib.get_home_dir(), '.cache', 'fleet-control.sock']);
-const LAUNCHER_BIN = GLib.build_filenamev([GLib.get_home_dir(), '.local', 'bin', 'fleet-ui']);
+const ORCH_BIN = GLib.build_filenamev([GLib.get_home_dir(), '.local', 'bin', 'fleet-ui']);
+const NODE_BIN = GLib.build_filenamev([GLib.get_home_dir(), '.local', 'bin', 'node-setup']);
 
 function sendFleetCmd(cmd, autoStart = false) {
     try {
@@ -24,8 +25,13 @@ function sendFleetCmd(cmd, autoStart = false) {
         conn.close(null);
         return true;
     } catch (_e) {
-        if (autoStart && GLib.file_test(LAUNCHER_BIN, GLib.FileTest.IS_EXECUTABLE)) {
-            GLib.spawn_command_line_async(`${LAUNCHER_BIN} --no-pill`);
+        if (autoStart) {
+            const bin = GLib.file_test(ORCH_BIN, GLib.FileTest.IS_EXECUTABLE)
+                ? ORCH_BIN
+                : (GLib.file_test(NODE_BIN, GLib.FileTest.IS_EXECUTABLE) ? NODE_BIN : null);
+            if (bin) {
+                GLib.spawn_command_line_async(`${bin} --no-pill`);
+            }
         }
         return false;
     }
