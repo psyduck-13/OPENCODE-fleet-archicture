@@ -35,7 +35,7 @@ for p in sorted(root.rglob("*")):
     rel = p.relative_to(root)
     if any(part in skip_dirs for part in rel.parts):
         continue
-    if p.is_file() and p.suffix in (".py", ".sh", ".md", ".json"):
+    if p.is_file() and p.suffix in (".py", ".sh", ".md", ".json", ".js", ".css", ".ps1"):
         if p.name in ("fleet.json", "masters.json", "opencode.json"):
             continue
         h.update(str(rel).encode("utf-8"))
@@ -51,6 +51,56 @@ detect_existing_install() {
   [[ -x "${HOME}/.local/bin/node-setup" ]] && found=1
   [[ -x "${HOME}/.local/bin/fleet-ui" ]] && found=1
   return $((found == 0))
+}
+
+detect_saved_mode() {
+  local has_node=0 has_orch=0
+  [[ -f "${SYSTEMD_DIR}/fleet-node-agent.service" || -x "${HOME}/.local/bin/node-setup" ]] && has_node=1
+  [[ -f "${SYSTEMD_DIR}/fleet-orchestrator-widget.service" || -x "${HOME}/.local/bin/fleet-ui" ]] && has_orch=1
+  if [[ "$has_node" -eq 1 && "$has_orch" -eq 1 ]]; then
+    echo "--both"
+  elif [[ "$has_orch" -eq 1 ]]; then
+    echo "--orchestrator"
+  else
+    echo "--node"
+  fi
+}
+
+load_saved_node_args() {
+  SAVED_NODE_ARGS=()
+  local svc="${SYSTEMD_DIR}/fleet-node-agent.service"
+  [[ -f "$svc" ]] || return 0
+  local parsed
+  parsed="$(python3 - "$svc" <<'PYEOF'
+import shlex, sys
+from pathlib import Path
+text = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
+exec_line = ""
+for line in text.splitlines():
+    if line.strip().startswith("ExecStart="):
+        exec_line = line.strip().split("=", 1)[1].strip()
+        break
+if not exec_line:
+    sys.exit(0)
+toks = shlex.split(exec_line)
+mapping = {"--node-id": "--node-id", "--node-name": "--name", "--bind": "--ip"}
+out = []
+i = 0
+while i < len(toks) - 1:
+    if toks[i] in mapping:
+        out.extend([mapping[toks[i]], toks[i + 1]])
+        i += 2
+    else:
+        i += 1
+for item in out:
+    print(item)
+PYEOF
+)"
+  if [[ -n "$parsed" ]]; then
+    while IFS= read -r line; do
+      SAVED_NODE_ARGS+=("$line")
+    done <<< "$parsed"
+  fi
 }
 
 save_fingerprint() {
@@ -103,8 +153,18 @@ if detect_existing_install; then
 fi
 
 MODE="${1:-}"
+SAVED_NODE_ARGS=()
 if [[ -n "$MODE" ]]; then
   shift
+elif [[ "$ACTION" == "update" ]]; then
+  MODE="$(detect_saved_mode)"
+  echo "[update] Detected existing setup mode: ${MODE}"
+  if [[ "$MODE" == "--node" || "$MODE" == "--both" ]]; then
+    load_saved_node_args
+    if [[ ${#SAVED_NODE_ARGS[@]} -gt 0 ]]; then
+      echo "[update] Reusing saved node settings: ${SAVED_NODE_ARGS[*]}"
+    fi
+  fi
 else
   echo "=========================================="
   echo "  OpenCode Fleet v2 — Setup Selector"
@@ -119,6 +179,10 @@ else
     3) MODE="--both" ;;
     *) echo "Invalid choice." >&2; exit 1 ;;
   esac
+fi
+
+if [[ "$ACTION" == "update" && $# -eq 0 && ${#SAVED_NODE_ARGS[@]} -gt 0 ]]; then
+  set -- "${SAVED_NODE_ARGS[@]}"
 fi
 
 if [[ "$ACTION" == "reinstall" ]]; then
