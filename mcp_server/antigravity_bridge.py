@@ -87,6 +87,38 @@ def _looks_like_quota_error(text: str) -> bool:
     return any(tok in low for tok in _QUOTA_MARKERS)
 
 
+def agy_usage(timeout_s: float = 10.0) -> dict[str, Any]:
+    """Query live quota percentages from `agy usage` (cached/polled every ~60s)."""
+    agy_bin = find_agy_binary()
+    if not agy_bin:
+        return {}
+    try:
+        proc = subprocess.run(
+            [agy_bin, "usage"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+        )
+        text = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    except Exception:
+        return {}
+    import re
+    out: dict[str, Any] = {}
+    for line in text.splitlines():
+        m = re.search(r"(Gemini Models|Claude and GPT models)\s+(Weekly Limit Remaining|Five Hour Limit Remaining)\s+(\d+)%", line, re.I)
+        if not m:
+            continue
+        group = "gemini" if "gemini" in m.group(1).lower() else "claude_gpt"
+        window = "week" if "weekly" in m.group(2).lower() else "5h"
+        out[f"{group}_{window}_avail"] = max(0, min(100, int(m.group(3))))
+    if "gemini_5h_avail" in out:
+        out["5h_avail"] = out["gemini_5h_avail"]
+    if "gemini_week_avail" in out:
+        out["week_avail"] = out["gemini_week_avail"]
+    return out
+
+
 def sdk_status() -> dict[str, Any]:
     """Return non-fatal availability info for both `agy` CLI (Pro/sub) and Python SDK (API key)."""
     agy_bin = find_agy_binary()
@@ -143,7 +175,13 @@ def _run_agy_cli(agy_bin: str, prompt: str, system_instructions: str, timeout_s:
         f"{t_sec}s",
     ]
     model = os.environ.get("FLEET_AGY_MODEL", "").strip()
-    if model:
+    if not model:
+        try:
+            from orchestrator.state import FleetStateStore
+            model = str((FleetStateStore().read().get("selected_models") or {}).get("antigravity") or "").strip()
+        except Exception:
+            model = ""
+    if model and model.lower() not in ("default", "default (agy)"):
         cmd.extend(["--model", model])
     proc = subprocess.run(
         cmd,

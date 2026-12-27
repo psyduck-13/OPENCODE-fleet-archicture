@@ -121,6 +121,7 @@ class FleetStateStore:
             "selected_models": {},
             "active_plan_path": "",
             "tracked_plans": [],
+            "active_tasks": {},
             "next_mode_hint": "",
             "updated_at": time.time(),
         }
@@ -151,6 +152,8 @@ class FleetStateStore:
                 base["active_plan_path"] = saved["active_plan_path"]
             if isinstance(saved.get("tracked_plans"), list):
                 base["tracked_plans"] = [str(p) for p in saved["tracked_plans"] if p]
+            if isinstance(saved.get("active_tasks"), dict):
+                base["active_tasks"] = {str(k): str(v) for k, v in saved["active_tasks"].items() if v}
             if isinstance(saved.get("next_mode_hint"), str):
                 base["next_mode_hint"] = saved["next_mode_hint"]
             base["updated_at"] = saved.get("updated_at", base["updated_at"])
@@ -191,6 +194,14 @@ class FleetStateStore:
                     data["tracked_plans"] = tp[:12]
             if "tracked_plans" in changes and isinstance(changes["tracked_plans"], list):
                 data["tracked_plans"] = [str(p) for p in changes["tracked_plans"] if p][:12]
+            if "active_tasks" in changes and isinstance(changes["active_tasks"], dict):
+                cur = dict(data.get("active_tasks") or {})
+                for k, v in changes["active_tasks"].items():
+                    if v:
+                        cur[str(k)] = str(v)
+                    else:
+                        cur.pop(str(k), None)
+                data["active_tasks"] = cur
             if "next_mode_hint" in changes:
                 data["next_mode_hint"] = str(changes["next_mode_hint"] or "").lower()
             data["updated_at"] = time.time()

@@ -463,15 +463,25 @@ def _execute_batch(args: dict[str, Any], client: FleetClient, executor: FleetExe
             store.update_task(tid, status="running", last_worker="agy-cli")
         except Exception:
             pass
-        res = ag_bridge.escalate_task(
-            instruction=str(task.get("instruction") or ""),
-            workspace_dir=ws,
-            target_files=list(task.get("target_files") or []),
-            context_files=list(task.get("context_files") or []),
-            verify_cmd=str(task.get("verify_cmd") or ""),
-            task_id=tid,
-            auto_apply=True,
-        )
+        try:
+            client.store.update(active_tasks={"antigravity": tid})
+        except Exception:
+            pass
+        try:
+            res = ag_bridge.escalate_task(
+                instruction=str(task.get("instruction") or ""),
+                workspace_dir=ws,
+                target_files=list(task.get("target_files") or []),
+                context_files=list(task.get("context_files") or []),
+                verify_cmd=str(task.get("verify_cmd") or ""),
+                task_id=tid,
+                auto_apply=True,
+            )
+        finally:
+            try:
+                client.store.update(active_tasks={"antigravity": ""})
+            except Exception:
+                pass
         elapsed = round(time.monotonic() - t0, 2)
         st = str(res.get("status") or "failed")
         try:

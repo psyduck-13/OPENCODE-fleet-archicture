@@ -50,7 +50,7 @@ def opencode_live_usage(provider_id: str, window_hours: int = 24) -> dict[str, A
         return out
     now_ms = int(time.time() * 1000)
     since_ms = now_ms - int(window_hours * 3600 * 1000)
-    active_cutoff = now_ms - 180_000
+    active_cutoff = now_ms - 15_000
     target = provider_id.lower()
     try:
         with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.5) as db:

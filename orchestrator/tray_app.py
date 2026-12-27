@@ -67,6 +67,11 @@ def _toggle_node_inspect(w: NodeWidget | None) -> None:
     if w.isVisible():
         w.slide_up()
     else:
+        geo = _screen_geo()
+        if w.graph_win is not None and w.graph_win.isVisible():
+            w.move(w.graph_win.x(), w.graph_win.y() + w.graph_win.height() - 2)
+        else:
+            w.move(geo.left() + 14, geo.top() + 12)
         w.slide_down()
 
 
@@ -81,14 +86,14 @@ def _toggle_normal(w: W.QWidget | None) -> None:
         w.activateWindow()
 
 
-def _toggle_graph(w: W.QWidget | None, slot: int = 0) -> None:
+def _toggle_graph(w: W.QWidget | None, slot: int = 0, side: str = "right") -> None:
     if w is None:
         return
     if w.isVisible():
         w.hide()
         return
     geo = _screen_geo()
-    x = geo.right() - w.width() - 14
+    x = (geo.left() + 14) if side == "left" else (geo.right() - w.width() - 14)
     y = geo.top() + 12 + slot * 260
     w.move(max(geo.left() + 8, x), max(geo.top() + 8, y))
     w.showNormal()
@@ -321,18 +326,18 @@ def main() -> int:
         elif cmd in ("open_assignment", "open_assign_popup"):
             _open_chooser_popup(force=True)
         elif cmd in ("open_graph", "toggle_orch_graph", "toggle_orch"):
-            _toggle_graph(orch_graph, slot=0)
+            _toggle_graph(orch_graph, slot=0, side="right")
         elif cmd == "open_status":
             _open_status_win()
         elif cmd == "open_analyze_popup":
             _open_analyze_popup(force=True)
         elif cmd in ("toggle_node_graph", "toggle_node"):
-            _toggle_graph(node_graph, slot=1 if (orch_graph and orch_graph.isVisible()) else 0)
+            _toggle_graph(node_graph, slot=0, side="left")
         elif cmd == "toggle_node_inspect":
             _toggle_node_inspect(node_inspect)
         elif cmd == "show_both":
-            _toggle_graph(orch_graph, slot=0) if (orch_graph and not orch_graph.isVisible()) else None
-            _toggle_graph(node_graph, slot=1) if (node_graph and not node_graph.isVisible()) else None
+            _toggle_graph(orch_graph, slot=0, side="right") if (orch_graph and not orch_graph.isVisible()) else None
+            _toggle_graph(node_graph, slot=0, side="left") if (node_graph and not node_graph.isVisible()) else None
         elif cmd == "hide_all":
             for w in (orch_graph, orch_inspect, node_graph, node_inspect):
                 if w is not None:
@@ -352,9 +357,19 @@ def main() -> int:
     ipc.command.connect(_handle_ipc)
     _start_ipc_server(ipc)
 
-    # Everything starts HIDDEN unless explicitly asked via --show-graph
+    # Everything starts HIDDEN unless explicitly asked via --show-graph or a first-click pending command
     if args.show_graph:
         _toggle_graph(orch_graph or node_graph, slot=0)
+    pending_path = Path.home() / ".cache" / "fleet-control.pending"
+    if pending_path.is_file():
+        try:
+            pending_cmds = pending_path.read_text(encoding="utf-8").splitlines()
+            pending_path.unlink(missing_ok=True)
+            for pcmd in pending_cmds:
+                if pcmd.strip():
+                    C.QTimer.singleShot(120, lambda c=pcmd.strip(): _handle_ipc(c))
+        except Exception:
+            pass
 
     return app.exec()
 

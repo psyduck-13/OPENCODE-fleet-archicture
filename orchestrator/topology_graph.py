@@ -288,14 +288,16 @@ class TopologyGraphWidget(W.QFrame):
         # Online involved node boxes + DeepSeek DGX (locally hosted on ZeroTier) vertically centered on RIGHT
         nodes = list(self._nodes)
         ds_live = self._masters_live.get("deepseek") or {}
+        agy_live = self._masters_live.get("antigravity") or {}
+        ds_actually_streaming = bool(ds_live.get("active")) and not bool(agy_live.get("active"))
         nodes.insert(0, {
             "id": "deepseek",
             "name": "DeepSeek DGX",
             "online": True,
             "enabled_by_user": True,
             "ollama_status": "active",
-            "loaded_models": ["V4.1-Flash"] if ds_live.get("active") else [],
-            "current_user": "opencode" if (self._active_master == "deepseek" or ds_live.get("active")) else "",
+            "loaded_models": ["V4.1-Flash"] if ds_actually_streaming else [],
+            "current_user": "opencode" if ds_actually_streaming else "",
             "is_local_dgx": True,
         })
         node_rects: list[tuple[dict[str, Any], C.QRectF]] = []
@@ -314,7 +316,8 @@ class TopologyGraphWidget(W.QFrame):
             live = self._masters_live.get(mid) or {}
             mp = self._active_probe(f"master:{mid}")
             is_probing = bool(mp and mp.get("state") == "probing")
-            is_streaming = (is_sel and bool(live.get("active"))) or is_probing
+            is_active = (is_sel and bool(live.get("active"))) or (mid == "antigravity" and bool(live.get("active")))
+            is_streaming = is_active or is_probing
             link_col = "#39FF14" if (mp and mp.get("state") == "pass") else ("#F97316" if (mp and mp.get("state") == "fail") else MASTER_LINK_HEX)
             start = C.QPointF(rect.right(), rect.center().y())
             spread = (idx - (len(master_rects) - 1) / 2.0) * 11.0
@@ -324,14 +327,14 @@ class TopologyGraphWidget(W.QFrame):
             c2 = C.QPointF(mid_x, end.y())
             self._draw_bezier_link(
                 p, start, c1, c2, end, accent,
-                highlighted=is_sel or bool(mp), streaming=is_streaming,
+                highlighted=is_sel or is_active or bool(mp), streaming=is_streaming,
                 link_hex=link_col,
             )
 
         # Draw CENTER (OpenCode) -> RIGHT (Involved Online Nodes) horizontal Bezier links
         for idx, (node, rect) in enumerate(node_rects):
             nid = str(node.get("id", ""))
-            ps = self._active_probe(nid)
+            ps = self._active_probe(nid) or self._active_probe(f"master:{nid}")
             is_probing = bool(ps and ps.get("state") == "probing")
             busy = (bool(node.get("current_user")) and bool(node.get("loaded_models"))) or is_probing
             col = NODE_COLORS.get(nid, "#38BDF8")
@@ -353,11 +356,14 @@ class TopologyGraphWidget(W.QFrame):
         for mid, label, accent, rect, is_sel in master_rects:
             live = self._masters_live.get(mid) or {}
             mp = self._active_probe(f"master:{mid}")
+            is_live_active = mid == "antigravity" and bool(live.get("active"))
             if mp:
                 sub = str(mp.get("text") or mp.get("state") or "")
+            elif is_live_active:
+                sub = f"RUN: {live.get('task') or 'task'}"
             else:
                 sub = f"{live['rate']:.0f} tok/s" if live.get("rate") else ("active" if is_sel else "standby")
-            self._draw_box(p, rect, label, sub, accent, highlighted=is_sel or bool(mp), is_master=True)
+            self._draw_box(p, rect, label, sub, accent, highlighted=is_sel or is_live_active or bool(mp), is_master=True)
             if mp and mp.get("state") in ("pass", "fail") and m_blink_on:
                 bcol = G.QColor("#39FF14" if mp["state"] == "pass" else "#F97316")
                 fill = G.QColor(bcol)
@@ -405,7 +411,7 @@ class TopologyGraphWidget(W.QFrame):
             blink_on = int(self._phase * 10.0) % 2 == 0
             for node, rect in node_rects:
                 nid = str(node.get("id", ""))
-                ps = self._active_probe(nid)
+                ps = self._active_probe(nid) or self._active_probe(f"master:{nid}")
                 loaded = node.get("loaded_models") or []
                 name = str(node.get("name") or nid)
                 dot_col = "#FACC15" if node.get("stale") else NODE_COLORS.get(nid, "#38BDF8")

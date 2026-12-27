@@ -26,6 +26,10 @@ function sendFleetCmd(cmd, autoStart = false) {
         return true;
     } catch (_e) {
         if (autoStart) {
+            try {
+                const pendingPath = GLib.build_filenamev([GLib.get_home_dir(), '.cache', 'fleet-control.pending']);
+                GLib.file_set_contents(pendingPath, `${cmd}\n`);
+            } catch (_w) {}
             const bin = GLib.file_test(ORCH_BIN, GLib.FileTest.IS_EXECUTABLE)
                 ? ORCH_BIN
                 : (GLib.file_test(NODE_BIN, GLib.FileTest.IS_EXECUTABLE) ? NODE_BIN : null);
@@ -87,16 +91,59 @@ class FleetControlIndicator extends PanelMenu.Button {
     }
 });
 
+const NodeControlIndicator = GObject.registerClass(
+class NodeControlIndicator extends PanelMenu.Button {
+    _init() {
+        super._init(0.0, 'Node-Control');
+
+        const box = new St.BoxLayout({
+            style_class: 'panel-status-menu-box fleet-control-box',
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+        this._dot = new St.Label({
+            text: '●',
+            style_class: 'fleet-control-dot',
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+        this._label = new St.Label({
+            text: 'Node-Control',
+            style_class: 'fleet-control-label',
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+        box.add_child(this._dot);
+        box.add_child(this._label);
+        this.add_child(box);
+
+        this._addItem('Node Graph View (On Top)', 'toggle_node_graph', true);
+        this._addItem('Node Inspect Widget', 'toggle_node_inspect', true);
+        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+        this._addItem('Refresh Node', 'refresh_all', false);
+        this._addItem('Hide All', 'hide_all', false);
+    }
+
+    _addItem(title, cmd, autoStart) {
+        const item = new PopupMenu.PopupMenuItem(title);
+        item.connect('activate', () => sendFleetCmd(cmd, autoStart));
+        this.menu.addMenuItem(item);
+    }
+});
+
 export default class FleetControlExtension extends Extension {
     enable() {
         this._indicator = new FleetControlIndicator();
+        this._nodeIndicator = new NodeControlIndicator();
         Main.panel.addToStatusArea('fleet-control', this._indicator, 0, 'right');
+        Main.panel.addToStatusArea('node-control', this._nodeIndicator, 1, 'left');
     }
 
     disable() {
         if (this._indicator) {
             this._indicator.destroy();
             this._indicator = null;
+        }
+        if (this._nodeIndicator) {
+            this._nodeIndicator.destroy();
+            this._nodeIndicator = null;
         }
     }
 }

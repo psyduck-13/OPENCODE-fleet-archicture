@@ -715,25 +715,19 @@ class NodeWidget(W.QWidget):
             return C.QPoint(self.graph_win.x(), self.graph_win.y() + self.graph_win.height() - 2)
         screen = W.QApplication.primaryScreen()
         geo = screen.availableGeometry() if screen else C.QRect(0, 0, 1920, 1080)
-        return C.QPoint(geo.right() - self.width() - 14, geo.top() + 12)
+        return C.QPoint(geo.left() + 14, geo.top() + 12)
 
     def slide_down(self) -> None:
         self.adjustSize()
         target = self._anchor_pos()
-        start = C.QPoint(target.x(), target.y() - 32)
         if self._slide_anim and self._slide_anim.state() == C.QAbstractAnimation.Running:
             self._slide_anim.stop()
-        self.move(start)
+        # Move & show synchronously so GNOME Wayland/XWayland maps cleanly on first click
+        self.move(target)
         self.showNormal()
+        self.show()
         self.raise_()
         self.activateWindow()
-        anim = C.QPropertyAnimation(self, b"pos", self)
-        anim.setDuration(220)
-        anim.setStartValue(start)
-        anim.setEndValue(target)
-        anim.setEasingCurve(C.QEasingCurve.OutCubic)
-        self._slide_anim = anim
-        anim.start()
 
     def slide_up(self) -> None:
         if not self.isVisible():

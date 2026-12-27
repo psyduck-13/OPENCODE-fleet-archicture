@@ -12,7 +12,7 @@ from typing import Any
 
 from PySide6 import QtCore as C, QtWidgets as W
 
-from mcp_server.antigravity_bridge import sdk_status as agy_sdk_status
+from mcp_server.antigravity_bridge import agy_usage, sdk_status as agy_sdk_status
 from orchestrator.app_launcher import ensure_domain_app, probe_all_domains
 from orchestrator.current_status_window import CurrentStatusWindow
 from orchestrator.fleet_client import (
@@ -197,6 +197,7 @@ class OrchInspectWindow(W.QWidget):
     """Compact 460px non-scrolling Inspection & Setup drawer sliding down beneath OrchGraphWindow."""
 
     _snapshot_ready = C.Signal(dict)
+    _partial_ready = C.Signal(str, object)
     _feedback_ready = C.Signal(str, bool)
     _node_probe_visual = C.Signal(str, str, str)
     _master_probe_visual = C.Signal(str, str, str)
@@ -208,6 +209,9 @@ class OrchInspectWindow(W.QWidget):
         self._cards: dict[str, InspectNodeCard] = {}
         self._last_codex_at = 0.0
         self._codex_cache: dict[str, Any] = {}
+        self._last_agy_usage_at = 0.0
+        self._agy_usage_cache: dict[str, Any] = {}
+        self._polling = False
         self._slide_anim: C.QPropertyAnimation | None = None
 
         # Reset closed GUI domains to OFF on startup (clean state after reboot)
@@ -244,10 +248,6 @@ class OrchInspectWindow(W.QWidget):
         hdr.addWidget(t)
         self.mode_badge = W.QLabel("PLAN")
         hdr.addWidget(self.mode_badge)
-        self.agy_badge = W.QLabel("AGY: —")
-        self.agy_badge.setStyleSheet("background: #1E293B; color: #94A3B8; border-radius: 4px; padding: 1px 6px; font-size: 9px; font-weight: 700;")
-        self.agy_badge.setToolTip("Antigravity CLI bridge status")
-        hdr.addWidget(self.agy_badge)
         hdr.addStretch(1)
         self.abort_btn = W.QPushButton("Stop Run")
         self.abort_btn.setStyleSheet("QPushButton { background: #7F1D1D; border-color: #EF4444; color: #FEE2E2; padding: 2px 6px; } QPushButton:hover { background: #991B1B; }")
@@ -295,6 +295,22 @@ class OrchInspectWindow(W.QWidget):
         self.online_warn_lbl.hide()
         root.addWidget(self.online_warn_lbl)
 
+        # Modular non-blocking loading bar (shows while independent probes finish)
+        self.loading_bar = W.QProgressBar()
+        self.loading_bar.setRange(0, 100)
+        self.loading_bar.setValue(0)
+        self.loading_bar.setTextVisible(True)
+        self.loading_bar.setFormat("Loading endpoints… %p%")
+        self.loading_bar.setFixedHeight(14)
+        self.loading_bar.setStyleSheet(
+            "QProgressBar { background: #131C27; border: 1px solid #223042; border-radius: 5px; font-size: 8.5px; color: #E2E8F0; text-align: center; }"
+            "QProgressBar::chunk { background: #38BDF8; border-radius: 4px; }"
+        )
+        self.loading_bar.hide()
+        root.addWidget(self.loading_bar)
+        self._last_snap: dict[str, Any] = {}
+        self._pending_parts: set[str] = set()
+
         # SECTION 1: ONLINE MODELS (Nemotron, OpenAI, Antigravity)
         ol_hdr = W.QLabel("ONLINE MODELS (CLOUD / PRO)")
         ol_hdr.setObjectName("section")
@@ -339,9 +355,9 @@ class OrchInspectWindow(W.QWidget):
             btns.setSpacing(2)
             rb = W.QPushButton("↻")
             rb.setFixedWidth(20)
-            rb.clicked.connect(lambda _=False, k=mid: self.on_refresh_master(k) if k != "antigravity" else self.poll_async())
+            rb.clicked.connect(lambda _=False, k=mid: self.on_refresh_master(k) if k != "antigravity" else self.on_probe_antigravity())
             pb = W.QPushButton("Prb")
-            pb.clicked.connect(lambda _=False, k=mid: self.on_probe_master(k) if k != "antigravity" else self.poll_async())
+            pb.clicked.connect(lambda _=False, k=mid: self.on_probe_master(k) if k != "antigravity" else self.on_probe_antigravity())
             rb.hide()
             pb.hide()
             self._analysis_btns.extend([rb, pb])
@@ -350,6 +366,23 @@ class OrchInspectWindow(W.QWidget):
             info.addLayout(top_l)
             info.addWidget(sl)
             info.addWidget(en_btn)
+            if mid == "antigravity":
+                self.agy_model_combo = W.QComboBox()
+                self.agy_model_combo.setToolTip("Choose which Antigravity model `agy -p` uses")
+                self.agy_model_combo.addItems([
+                    "default (agy)",
+                    "gemini-4-neon-low",
+                    "gemini-4-neon-medium",
+                    "gemini-4-neon-high",
+                    "gemini-4-carbon-medium",
+                    "gemini-4-carbon-high",
+                    "gemini-helium-medium",
+                    "gemini-4-hydrogen-medium",
+                    "claude-sonnet-5-5-medium",
+                    "claude-opus-5-5-medium",
+                ])
+                self.agy_model_combo.currentTextChanged.connect(self._on_agy_model_changed)
+                info.addWidget(self.agy_model_combo)
             info.addLayout(btns)
             cl.addLayout(info, 1)
             ring = MasterRingGauge(accent, 42)
@@ -441,6 +474,7 @@ class OrchInspectWindow(W.QWidget):
         root.addLayout(self.nodes_grid)
 
         self._snapshot_ready.connect(self.apply_snapshot)
+        self._partial_ready.connect(self._apply_partial)
         self._feedback_ready.connect(self._show_feedback)
         if self.graph_win is not None:
             self._node_probe_visual.connect(self.graph_win.set_node_probe_state)
@@ -462,6 +496,16 @@ class OrchInspectWindow(W.QWidget):
     def slide_down(self) -> None:
         self._sync_flag_btn_styles()
         self.adjustSize()
+        target = self._anchor_pos()
+        if self._slide_anim and self._slide_anim.state() == C.QAbstractAnimation.Running:
+            self._slide_anim.stop()
+        # Move & show synchronously so GNOME Wayland/XWayland maps cleanly on the VERY FIRST click
+        self.move(target)
+        self.showNormal()
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        self.poll_async()
 
     def _sync_flag_btn_styles(self, cleared_ack: bool = False) -> None:
         flagged = self._abort_flag_path.is_file()
@@ -488,26 +532,11 @@ class OrchInspectWindow(W.QWidget):
     def _on_clear_abort_flag(self) -> None:
         try:
             self._abort_flag_path.unlink(missing_ok=True)
-            self._show_feedback("Abort flag cleared — ready to run next batch.")
+            self._show_feedback("Abort flag cleared — ready to run next batch.", ok=True)
         except Exception as exc:
-            self._show_feedback(f"Failed to clear abort flag: {exc}")
+            self._show_feedback(f"Failed to clear abort flag: {exc}", ok=False)
         self._sync_flag_btn_styles(cleared_ack=True)
         C.QTimer.singleShot(2500, self._sync_flag_btn_styles)
-        target = self._anchor_pos()
-        start = C.QPoint(target.x(), target.y() - 36)
-        if self._slide_anim and self._slide_anim.state() == C.QAbstractAnimation.Running:
-            self._slide_anim.stop()
-        self.move(start)
-        self.showNormal()
-        self.raise_()
-        self.activateWindow()
-        anim = C.QPropertyAnimation(self, b"pos", self)
-        anim.setDuration(220)
-        anim.setStartValue(start)
-        anim.setEndValue(target)
-        anim.setEasingCurve(C.QEasingCurve.OutCubic)
-        self._slide_anim = anim
-        anim.start()
 
     def slide_up(self) -> None:
         if not self.isVisible():
@@ -525,7 +554,7 @@ class OrchInspectWindow(W.QWidget):
         self._slide_anim = anim
         anim.start()
 
-    def _show_feedback(self, msg: str, ok: bool) -> None:
+    def _show_feedback(self, msg: str, ok: bool = True) -> None:
         self.feedback_lbl.setText(msg)
         self.feedback_lbl.setStyleSheet(f"color: {'#86EFAC' if ok else '#FCA5A5'}; font-size: 9.5px;")
         self.feedback_lbl.show()
@@ -654,37 +683,97 @@ class OrchInspectWindow(W.QWidget):
 
         threading.Thread(target=_work, daemon=True).start()
 
-    def poll_async(self) -> None:
-        def _fetch():
-            state = self.client.store.read()
-            master = self.client.get_active_master()
-            all_masters = self.client.get_all_masters() if hasattr(self.client, "get_all_masters") else [master]
-            nodes = self.client.get_all_nodes()
-            now = time.monotonic()
-            if (now - self._last_codex_at) >= 60.0:
-                self._codex_cache = codex_limits()
-                self._last_codex_at = now
-            oc_ctx = opencode_active_context()
-            oc_mode = oc_ctx.get("mode", "")
-            cur_mode = str(state.get("active_mode") or "")
-            if "fast" in str(oc_ctx.get("agent") or "").lower():
-                auto_map = {"plan": "auto-plan", "execute": "auto-execute", "analyze": "auto-verify", "auto-plan": "auto-plan", "auto-execute": "auto-execute", "auto-verify": "auto-verify"}
-                state["active_mode"] = auto_map.get(cur_mode, oc_mode or "auto-plan")
-                if state["active_mode"] == "auto-plan" and any(n.get("online") and n.get("enabled_by_user") and n.get("current_user") and n.get("loaded_models") for n in nodes):
-                    state["active_mode"] = "auto-execute"
-            elif oc_mode and oc_mode != cur_mode:
-                state["active_mode"] = oc_mode
-            self._snapshot_ready.emit({
-                "state": state,
-                "master": master,
-                "all_masters": all_masters,
-                "nodes": nodes,
-                "domains": probe_all_domains(state.get("enabled_domains") or {}),
-                "antigravity": agy_sdk_status(),
-                "codex": self._codex_cache,
-            })
+    def _apply_partial(self, key: str, value: Any) -> None:
+        self._pending_parts.discard(key)
+        snap = dict(self._last_snap)
+        if key == "base" and isinstance(value, dict):
+            snap.update(value)
+        else:
+            snap[key] = value
+        self._last_snap = snap
+        if snap.get("state"):
+            self.apply_snapshot(snap)
+        if not self._pending_parts:
+            self.loading_bar.hide()
+        else:
+            done = max(1, 4 - len(self._pending_parts))
+            pct = max(15, int(round(100.0 * done / 4.0)))
+            self.loading_bar.setValue(pct)
+            self.loading_bar.setFormat(f"Waiting: {', '.join(sorted(self._pending_parts))}… {pct}%")
+            self.loading_bar.show()
 
-        threading.Thread(target=_fetch, daemon=True).start()
+    def poll_async(self) -> None:
+        if self._polling:
+            return
+        self._polling = True
+        now = time.monotonic()
+        need_codex = (now - self._last_codex_at) >= 60.0 or not self._codex_cache
+        need_agy_u = (now - self._last_agy_usage_at) >= 60.0 or not self._agy_usage_cache
+        parts = {"base", "nodes"}
+        if need_codex:
+            parts.add("codex")
+        if need_agy_u:
+            parts.add("agy_usage")
+        self._pending_parts = set(parts)
+        if not self._last_snap:
+            self.loading_bar.setValue(10)
+            self.loading_bar.setFormat("Loading endpoints… 10%")
+            self.loading_bar.show()
+
+        def _fetch_base() -> None:
+            try:
+                state = self.client.store.read()
+                master = self.client.get_active_master()
+                all_masters = self.client.get_all_masters() if hasattr(self.client, "get_all_masters") else [master]
+                domains = probe_all_domains(state.get("enabled_domains") or {})
+                agy_st = agy_sdk_status()
+                self._partial_ready.emit("base", {
+                    "state": state,
+                    "master": master,
+                    "all_masters": all_masters,
+                    "domains": domains,
+                    "antigravity": agy_st,
+                    "codex": self._codex_cache,
+                    "agy_usage": self._agy_usage_cache,
+                })
+            except Exception:
+                self._partial_ready.emit("base", {})
+
+        def _fetch_nodes() -> None:
+            try:
+                nodes = self.client.get_all_nodes()
+                self._partial_ready.emit("nodes", nodes)
+            except Exception:
+                self._partial_ready.emit("nodes", self._last_snap.get("nodes") or [])
+            finally:
+                self._polling = False
+
+        def _fetch_agy_usage() -> None:
+            try:
+                au = agy_usage()
+                if au:
+                    self._agy_usage_cache = au
+                self._last_agy_usage_at = time.monotonic()
+            except Exception:
+                pass
+            self._partial_ready.emit("agy_usage", self._agy_usage_cache)
+
+        def _fetch_codex() -> None:
+            try:
+                cx = codex_limits()
+                if cx:
+                    self._codex_cache = cx
+                self._last_codex_at = time.monotonic()
+            except Exception:
+                pass
+            self._partial_ready.emit("codex", self._codex_cache)
+
+        threading.Thread(target=_fetch_base, daemon=True).start()
+        threading.Thread(target=_fetch_nodes, daemon=True).start()
+        if need_agy_u:
+            threading.Thread(target=_fetch_agy_usage, daemon=True).start()
+        if need_codex:
+            threading.Thread(target=_fetch_codex, daemon=True).start()
 
     def apply_snapshot(self, snap: dict[str, Any]) -> None:
         state = snap["state"]
@@ -694,19 +783,7 @@ class OrchInspectWindow(W.QWidget):
         mcols = {"PLAN": ("#1E3A8A", "#BFDBFE"), "EXECUTE": ("#14532D", "#86EFAC"), "ANALYZE": ("#4C1D95", "#DDD6FE"), "AUTO-PLAN": ("#0E4F6E", "#7DD3FC"), "AUTO-EXECUTE": ("#14532D", "#86EFAC"), "AUTO-VERIFY": ("#4C1D95", "#DDD6FE")}
         mbg, mfg = mcols.get(mode, ("#1E3A8A", "#BFDBFE"))
         self.mode_badge.setStyleSheet(f"background: {mbg}; color: {mfg}; border-radius: 4px; padding: 1px 6px; font-size: 9px; font-weight: 700;")
-
         agy = snap.get("antigravity") or {}
-        if agy.get("available"):
-            self.agy_badge.setText("AGY: READY")
-            self.agy_badge.setStyleSheet("background: #0E4F6E; color: #7DD3FC; border-radius: 4px; padding: 1px 6px; font-size: 9px; font-weight: 700;")
-        elif float(agy.get("cooldown_remaining_s") or 0) > 0:
-            cd = int(round(float(agy["cooldown_remaining_s"])))
-            self.agy_badge.setText(f"AGY: CD {cd}s")
-            self.agy_badge.setStyleSheet("background: #78350F; color: #FDE68A; border-radius: 4px; padding: 1px 6px; font-size: 9px; font-weight: 700;")
-        else:
-            self.agy_badge.setText("AGY: OFF")
-            self.agy_badge.setStyleSheet("background: #1E293B; color: #94A3B8; border-radius: 4px; padding: 1px 6px; font-size: 9px; font-weight: 700;")
-        self.agy_badge.setToolTip(f"{agy.get('message', 'Antigravity bridge')}\nBackend: {agy.get('backend', 'none')}\nPath: {agy.get('agy_cli') or '—'}")
 
         by_id = {m.get("id"): m for m in (snap.get("all_masters") or []) if m.get("id")}
         cx = snap.get("codex") or {}
@@ -728,8 +805,32 @@ class OrchInspectWindow(W.QWidget):
             card.setStyleSheet(f"QFrame#card {{ background: {'#16263A' if sel else '#131C27'}; border: 1.5px solid {acc if sel else ('#223042' if en else '#1E293B')}; border-radius: 8px; }}")
             if key == "antigravity":
                 is_ok = bool(agy.get("available"))
-                sl.setText("agy-cli Ready" if is_ok else ("Cooldown" if float(agy.get("cooldown_remaining_s") or 0) > 0 else "Offline"))
-                ring.set_data(100.0 if is_ok else 0.0, "OK" if is_ok else "OFF", "agy", acc, active=is_ok and en)
+                active_agy = str((state.get("active_tasks") or {}).get("antigravity") or "")
+                sel_agy = str((state.get("selected_models") or {}).get("antigravity") or "default (agy)")
+                if hasattr(self, "agy_model_combo") and self.agy_model_combo.currentText() != sel_agy:
+                    self.agy_model_combo.blockSignals(True)
+                    idx = self.agy_model_combo.findText(sel_agy)
+                    if idx >= 0:
+                        self.agy_model_combo.setCurrentIndex(idx)
+                    self.agy_model_combo.blockSignals(False)
+                au = snap.get("agy_usage") or {}
+                if active_agy:
+                    sl.setText(f"RUN: {active_agy}")
+                    ring.set_data(100.0, "RUN", "agy", "#22C55E", active=True)
+                    card.setStyleSheet("QFrame#card { background: #13281A; border: 1.5px solid #22C55E; border-radius: 8px; }")
+                elif is_ok and "5h_avail" in au:
+                    h5 = float(au["5h_avail"])
+                    wk = au.get("week_avail", "—")
+                    sl.setText(f"Wk {wk}%")
+                    ring.set_data(h5, f"{h5:.0f}%", "5h", acc, active=en)
+                    tip = (
+                        f"Gemini: 5h {au.get('gemini_5h_avail', '—')}% · Wk {au.get('gemini_week_avail', '—')}%\n"
+                        f"Claude/GPT: 5h {au.get('claude_gpt_5h_avail', '—')}% · Wk {au.get('claude_gpt_week_avail', '—')}%"
+                    )
+                    card.setToolTip(tip)
+                else:
+                    sl.setText("agy-cli Ready" if is_ok else ("Cooldown" if float(agy.get("cooldown_remaining_s") or 0) > 0 else "Offline"))
+                    ring.set_data(100.0 if is_ok else 0.0, "OK" if is_ok else "OFF", "agy", acc, active=is_ok and en)
                 continue
             m = by_id.get(key) or {}
             live = m.get("live_usage") or {}
@@ -768,7 +869,15 @@ class OrchInspectWindow(W.QWidget):
             self.nodes_grid.addWidget(card, idx // 2, idx % 2)
 
         if self.graph_win is not None:
-            self.graph_win.update_state(mid, mode, snap.get("all_masters") or [], nodes)
+            masters_for_graph = list(snap.get("all_masters") or [])
+            active_agy = str((state.get("active_tasks") or {}).get("antigravity") or "")
+            masters_for_graph = [m for m in masters_for_graph if m.get("id") != "antigravity"]
+            masters_for_graph.append({
+                "id": "antigravity",
+                "label": "Antigravity",
+                "live_usage": {"active": bool(active_agy), "task": active_agy},
+            })
+            self.graph_win.update_state(mid, mode, masters_for_graph, nodes)
         self.adjustSize()
 
     def _style_mode_btns(self, mode_upper: str, next_hint: str) -> None:
@@ -850,8 +959,62 @@ class OrchInspectWindow(W.QWidget):
     def _on_toggle_online_endpoint(self, endpoint_id: str, enabled: bool) -> None:
         st = self.client.store.set_online_endpoint_enabled(endpoint_id, enabled)
         ok, msg = sync_enabled_endpoints_to_opencode(st.get("enabled_online_endpoints") or {})
-        self._show_feedback(msg if ok else f"Sync error: {msg}")
+        self._show_feedback(msg if ok else f"Sync error: {msg}", ok=ok)
         self.poll_async()
+
+    def _on_agy_model_changed(self, text: str) -> None:
+        val = "" if text.startswith("default") else text.strip()
+        self.client.store.set_node_model("antigravity", val)
+        self._show_feedback(f"Antigravity model -> {val or 'agy default'}", ok=True)
+
+    def on_probe_antigravity(self) -> None:
+        self._master_probe_visual.emit("antigravity", "probing", "Probing…")
+        self._show_feedback("Probing Antigravity (agy-cli)...", ok=True)
+
+        def _work() -> None:
+            t0 = time.monotonic()
+            st = agy_sdk_status()
+            ver = ""
+            if st.get("available") and st.get("agy_cli"):
+                try:
+                    proc = subprocess.run(
+                        [st["agy_cli"], "--version"],
+                        capture_output=True,
+                        text=True,
+                        timeout=4.0,
+                    )
+                    if proc.returncode == 0:
+                        ver = (proc.stdout or "").strip()
+                    else:
+                        st = dict(st, available=False, message=f"agy exited {proc.returncode}")
+                except Exception as exc:
+                    st = dict(st, available=False, message=f"agy probe error: {exc}")
+            # Ensure the animated data-flow particles are clearly visible like network probes
+            rem = 0.85 - (time.monotonic() - t0)
+            if rem > 0:
+                time.sleep(rem)
+            if st.get("available"):
+                self._agy_usage_cache = agy_usage()
+                self._last_agy_usage_at = time.monotonic()
+                label = f"PASS · v{ver}" if ver else "PASS · agy-cli"
+                h5 = self._agy_usage_cache.get("5h_avail")
+                wk = self._agy_usage_cache.get("week_avail")
+                qtxt = f" · 5h {h5}% / Wk {wk}%" if h5 is not None else ""
+                msg = f"Antigravity Probe PASS ({ver or 'agy-cli ready'}{qtxt})"
+                self._master_probe_visual.emit("antigravity", "pass", label)
+                self._feedback_ready.emit(msg, True)
+            elif float(st.get("cooldown_remaining_s") or 0) > 0:
+                cd = int(round(float(st["cooldown_remaining_s"])))
+                msg = f"Antigravity in quota cooldown ({cd}s remaining)"
+                self._master_probe_visual.emit("antigravity", "fail", f"CD {cd}s")
+                self._feedback_ready.emit(msg, False)
+            else:
+                msg = f"Antigravity Probe FAIL: {st.get('message', 'agy-cli unavailable')}"
+                self._master_probe_visual.emit("antigravity", "fail", "OFFLINE")
+                self._feedback_ready.emit(msg, False)
+            self.poll_async()
+
+        threading.Thread(target=_work, daemon=True).start()
 
     def _on_open_current_status(self) -> None:
         if self._status_win is None:
