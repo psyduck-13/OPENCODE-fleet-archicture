@@ -43,9 +43,9 @@ def atomic_write_json(path: Path, data: dict[str, Any]) -> None:
 
 def load_json_safe(path: Path, fallback: dict[str, Any] | None = None) -> dict[str, Any]:
     path = Path(path)
-    if not path.is_file():
-        return dict(fallback or {})
     try:
+        if not path.is_file():
+            return dict(fallback or {})
         data = json.loads(path.read_text(encoding="utf-8"))
         return data if isinstance(data, dict) else dict(fallback or {})
     except Exception:
@@ -81,8 +81,11 @@ def load_node_token(state_dir: Path = DEFAULT_STATE_DIR) -> str:
     if env_tok:
         return env_tok
     token_path = Path(state_dir) / TOKEN_FILE_NAME
-    if token_path.is_file():
-        return token_path.read_text(encoding="utf-8").strip()
+    try:
+        if token_path.is_file():
+            return token_path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
     return ""
 
 

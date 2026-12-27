@@ -116,11 +116,12 @@ class FleetV2Tests(unittest.TestCase):
 
             fc = FakeClient()
             ex = FleetExecutor(fc, chat_fn=fake_chat)
+            py = f'"{sys.executable}"'
             res = ex.execute_task(
                 instruction="Implement add(a, b)",
                 workspace_dir=ws,
                 target_files=["calc.py"],
-                verify_cmd="python3 -c 'import calc; assert calc.add(2, 3) == 5'",
+                verify_cmd=f'{py} -c "import calc; assert calc.add(2, 3) == 5"',
                 max_retries=2,
             )
             self.assertEqual(res["status"], "passed")
@@ -130,12 +131,13 @@ class FleetV2Tests(unittest.TestCase):
             self.assertNotIn(("lenovo-i9", "claim"), fc.actions)
 
             # Path outside workspace rejected
-            bad = ex.execute_task("x", ws, ["/etc/passwd"])
+            outside_path = str(Path(ws).parent / "outside_secret.txt")
+            bad = ex.execute_task("x", ws, [outside_path])
             self.assertEqual(bad["status"], "error")
 
             # Always-failing verification escalates to Master
             ex_fail = FleetExecutor(fc, chat_fn=lambda n, m, msgs, t: "===FILE: bad.py===\nX=0\n===END_FILE===\n")
-            esc = ex_fail.execute_task("x", ws, ["bad.py"], verify_cmd="python3 -c 'import bad; assert bad.X==1'", max_retries=1)
+            esc = ex_fail.execute_task("x", ws, ["bad.py"], verify_cmd=f'{py} -c "import bad; assert bad.X==1"', max_retries=1)
             self.assertEqual(esc["status"], "escalate_to_master")
 
     def test_node_controller_fallback_ollama_url_discovers_models(self):

@@ -16,6 +16,7 @@ Features:
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -73,6 +74,14 @@ QPushButton#unloadBtn:pressed { background: #451A03; }
 QPushButton#unloadBtn:disabled { background: #111827; border-color: #1E293B; color: #475569; }
 QPushButton#headerBtn { background: transparent; border: 0; color: #94A3B8; font-size: 13px; padding: 2px 6px; }
 QPushButton#headerBtn:hover { color: #F8FAFC; background: #1E293B; }
+QScrollArea#bodyScroll { background: transparent; border: 0; }
+QScrollArea#bodyScroll > QWidget > QWidget { background: transparent; }
+QScrollBar:vertical { background: #0B1017; width: 8px; margin: 2px 0 2px 2px; border-radius: 4px; }
+QScrollBar::handle:vertical { background: #334155; min-height: 28px; border-radius: 4px; }
+QScrollBar::handle:vertical:hover { background: #475569; }
+QScrollBar::handle:vertical:pressed { background: #60A5FA; }
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; background: none; border: 0; }
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: none; }
 """
 
 
@@ -436,7 +445,7 @@ class OrchestratorWidget(W.QWidget):
         self._codex_cache: dict[str, Any] = {}
         self._show_offline = False
         self._graph_expanded = False
-        self._base_width = 420
+        self._base_width = 436
         self._expanded_width = 708
 
         self.setWindowTitle("OpenCode Fleet v2 — Orchestrator")
@@ -453,16 +462,10 @@ class OrchestratorWidget(W.QWidget):
         outer.addWidget(surface)
 
         main_col = W.QVBoxLayout(surface)
-        main_col.setContentsMargins(12, 10, 12, 12)
+        main_col.setContentsMargins(12, 10, 10, 12)
         main_col.setSpacing(8)
 
-        left_container = W.QWidget()
-        layout = W.QVBoxLayout(left_container)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(8)
-        main_col.addWidget(left_container)
-
-        # Header
+        # Header (pinned above the scroll area)
         header = W.QHBoxLayout()
         title = W.QLabel("Fleet v2 Orchestrator")
         title.setObjectName("title")
@@ -505,7 +508,23 @@ class OrchestratorWidget(W.QWidget):
         close_btn.setToolTip("Hide to system tray (use tray icon → Quit to exit)")
         close_btn.clicked.connect(self.hide)
         header.addWidget(close_btn)
-        layout.addLayout(header)
+        main_col.addLayout(header)
+
+        # Scrollable body container below header
+        self.scroll_area = W.QScrollArea()
+        self.scroll_area.setObjectName("bodyScroll")
+        self.scroll_area.setFrameShape(W.QFrame.NoFrame)
+        self.scroll_area.setWidgetResizable(True)
+        self.scroll_area.setHorizontalScrollBarPolicy(C.Qt.ScrollBarAlwaysOff)
+        self.scroll_area.setVerticalScrollBarPolicy(C.Qt.ScrollBarAsNeeded)
+
+        self.scroll_content = W.QWidget()
+        self.scroll_content.setStyleSheet("background: transparent;")
+        layout = W.QVBoxLayout(self.scroll_content)
+        layout.setContentsMargins(0, 0, 4, 0)
+        layout.setSpacing(8)
+        self.scroll_area.setWidget(self.scroll_content)
+        main_col.addWidget(self.scroll_area, 1)
 
         # Collapsible Graphical Topology Panel directly below the header bar
         self.topology_graph = TopologyGraphWidget()
@@ -621,6 +640,7 @@ class OrchestratorWidget(W.QWidget):
         self.offline_box.setSpacing(5)
         self.offline_container.hide()
         layout.addWidget(self.offline_container)
+        layout.addStretch(1)
 
         self._snapshot_ready.connect(self.apply_snapshot)
         self._feedback_ready.connect(self._show_feedback)
@@ -630,6 +650,7 @@ class OrchestratorWidget(W.QWidget):
         self._timer.setInterval(3000)
         self._timer.timeout.connect(self.poll_async)
         self._timer.start()
+        self._fit_window_height()
         self.poll_async()
 
     def _setup_tray(self) -> W.QSystemTrayIcon | None:
@@ -669,13 +690,24 @@ class OrchestratorWidget(W.QWidget):
         tray.show()
         return tray
 
+    def _fit_window_height(self) -> None:
+        self.scroll_content.adjustSize()
+        content_h = self.scroll_content.sizeHint().height()
+        # Header + surface margins + outer frame padding (~72px)
+        desired_h = content_h + 74
+        screen = W.QApplication.primaryScreen()
+        max_h = int(screen.availableGeometry().height() * 0.86) if screen else 820
+        target_h = max(320, min(desired_h, max_h))
+        self.setFixedWidth(self._base_width)
+        self.resize(self._base_width, target_h)
+
     def _on_toggle_offline(self) -> None:
         self._show_offline = self.offline_toggle_btn.isChecked()
         self.offline_container.setVisible(self._show_offline)
         count = self.offline_box.count()
         arrow = "▾" if self._show_offline else "▸"
         self.offline_toggle_btn.setText(f"Offline Nodes ({count})  {arrow}")
-        self.adjustSize()
+        self._fit_window_height()
 
     def _on_abort_workflow(self) -> None:
         self.abort_btn.setEnabled(False)
@@ -691,7 +723,20 @@ class OrchestratorWidget(W.QWidget):
                 pass
             # Kill active/orphaned MCP worker processes so in-flight HTTP calls to Ollama drop immediately
             try:
-                subprocess.run(["pkill", "-TERM", "-f", "mcp_server/server.py"], capture_output=True, timeout=3)
+                if os.name == "nt":
+                    ps_kill = (
+                        "Get-CimInstance Win32_Process | "
+                        "Where-Object { $_.CommandLine -match 'mcp_server[\\\\/]server\\.py' } | "
+                        "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
+                    )
+                    subprocess.run(
+                        ["powershell", "-NoProfile", "-Command", ps_kill],
+                        capture_output=True,
+                        timeout=5,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    )
+                else:
+                    subprocess.run(["pkill", "-TERM", "-f", "mcp_server/server.py"], capture_output=True, timeout=3)
             except Exception:
                 pass
             # Release every online node claim
@@ -748,8 +793,7 @@ class OrchestratorWidget(W.QWidget):
         )
         self.topology_graph.setVisible(expand)
         self.mode_badge.setVisible(not expand)
-        self.setFixedWidth(self._base_width)
-        self.adjustSize()
+        self._fit_window_height()
 
     def _style_pin_btn(self, on_top: bool) -> None:
         if on_top:
@@ -1089,7 +1133,7 @@ class OrchestratorWidget(W.QWidget):
             nodes=nodes,
         )
 
-        self.adjustSize()
+        self._fit_window_height()
 
     def mousePressEvent(self, event: G.QMouseEvent) -> None:
         if event.button() == C.Qt.LeftButton:

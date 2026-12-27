@@ -89,8 +89,31 @@ def _http_json(url: str, method: str = "GET", payload: dict[str, Any] | None = N
 
 
 def _launch_ollama_terminal(model: str, ollama_url: str = "") -> tuple[bool, str]:
-    safe_model = shlex.quote(model.strip()) if model and model.strip() else ""
-    env_prefix = f"OLLAMA_HOST={shlex.quote(ollama_url.strip())} " if ollama_url and ollama_url.strip() else ""
+    clean_model = model.strip() if model and model.strip() else ""
+    clean_url = ollama_url.strip() if ollama_url and ollama_url.strip() else ""
+    if os.name == "nt":
+        ps_env = f"$env:OLLAMA_HOST='{clean_url}'; " if clean_url else ""
+        ps_cmd = f"{ps_env}ollama run '{clean_model}'" if clean_model else f"{ps_env}ollama list"
+        cmd_env = f"set OLLAMA_HOST={clean_url}&& " if clean_url else ""
+        cmd_str = f"{cmd_env}ollama run {clean_model}" if clean_model else f"{cmd_env}ollama list"
+        for binary, argv in (
+            ("wt.exe", ["wt.exe", "powershell", "-NoExit", "-Command", ps_cmd]),
+            ("pwsh.exe", ["pwsh.exe", "-NoExit", "-Command", ps_cmd]),
+            ("powershell.exe", ["powershell.exe", "-NoExit", "-Command", ps_cmd]),
+            ("cmd.exe", ["cmd.exe", "/K", cmd_str]),
+        ):
+            found = shutil.which(binary)
+            if found:
+                try:
+                    creationflags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
+                    subprocess.Popen([found] + argv[1:], creationflags=creationflags)
+                    return True, f"Opened {binary}"
+                except Exception as exc:
+                    return False, f"{binary} failed: {exc}"
+        return False, "No Windows terminal found (tried wt/pwsh/powershell/cmd)"
+
+    safe_model = shlex.quote(clean_model) if clean_model else ""
+    env_prefix = f"OLLAMA_HOST={shlex.quote(clean_url)} " if clean_url else ""
     cmd = f"{env_prefix}ollama run {safe_model}; exec bash" if safe_model else f"{env_prefix}ollama list; exec bash"
     for binary, argv in (
         ("ptyxis", ["ptyxis", "--", "bash", "-lc", cmd]),

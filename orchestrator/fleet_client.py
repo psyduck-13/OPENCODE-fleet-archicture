@@ -24,13 +24,68 @@ from orchestrator.state import (
 )
 
 
+def _find_opencode_db() -> Path | None:
+    candidates = [Path.home() / ".local" / "share" / "opencode" / "opencode.db"]
+    local_app = os.environ.get("LOCALAPPDATA")
+    if local_app:
+        candidates.append(Path(local_app) / "opencode" / "opencode.db")
+    for p in candidates:
+        if p.is_file():
+            return p
+    return None
+
+
+def _find_opencode_config() -> Path | None:
+    candidates = [Path.home() / ".config" / "opencode" / "opencode.json"]
+    appdata = os.environ.get("APPDATA")
+    if appdata:
+        candidates.append(Path(appdata) / "opencode" / "opencode.json")
+    for p in candidates:
+        if p.is_file():
+            return p
+    return None
+
+
+def _find_opencode_model_state() -> Path | None:
+    candidates = [Path.home() / ".local" / "state" / "opencode" / "model.json"]
+    local_app = os.environ.get("LOCALAPPDATA")
+    if local_app:
+        candidates.append(Path(local_app) / "opencode" / "model.json")
+    for p in candidates:
+        if p.is_file():
+            return p
+    return None
+
+
+def _find_opencode_cli() -> str | None:
+    for name in ("opencode", "opencode.exe", "opencode.cmd"):
+        found = shutil.which(name)
+        if found:
+            return found
+    candidates = [
+        Path.home() / ".opencode" / "bin" / ("opencode.exe" if os.name == "nt" else "opencode"),
+    ]
+    appdata = os.environ.get("APPDATA")
+    if appdata:
+        candidates.append(Path(appdata) / "npm" / "opencode.cmd")
+    local_app = os.environ.get("LOCALAPPDATA")
+    if local_app:
+        candidates.append(Path(local_app) / "Programs" / "opencode" / "opencode.exe")
+    for c in candidates:
+        if c.is_file():
+            return str(c)
+    return None
+
+
 def find_codex_binary() -> str:
-    found = shutil.which("codex")
-    if found:
-        return found
-    bundled = sorted(Path.home().glob(".vscode/extensions/openai.chatgpt-*/bin/*/codex"), reverse=True)
+    for name in ("codex", "codex.exe", "codex.cmd"):
+        found = shutil.which(name)
+        if found:
+            return found
+    pattern = ".vscode/extensions/openai.chatgpt-*/bin/*/codex.exe" if os.name == "nt" else ".vscode/extensions/openai.chatgpt-*/bin/*/codex"
+    bundled = sorted(Path.home().glob(pattern), reverse=True)
     for c in bundled:
-        if c.is_file() and os.access(c, os.X_OK):
+        if c.is_file() and (os.name == "nt" or os.access(c, os.X_OK)):
             return str(c)
     return "codex"
 
@@ -43,15 +98,16 @@ def opencode_live_usage(provider_id: str, window_hours: int = 24) -> dict[str, A
         "total_requests": 0,
         "total_tokens": 0,
     }
-    db_path = Path.home() / ".local" / "share" / "opencode" / "opencode.db"
-    if not db_path.is_file():
+    db_path = _find_opencode_db()
+    if not db_path:
         return out
     now_ms = int(time.time() * 1000)
     since_ms = now_ms - int(window_hours * 3600 * 1000)
     active_cutoff = now_ms - 180_000
     target = provider_id.lower()
     try:
-        with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.5) as db:
+        db_uri = f"{db_path.resolve().as_uri()}?mode=ro"
+        with sqlite3.connect(db_uri, uri=True, timeout=1.5) as db:
             rows = db.execute(
                 "SELECT time_created, time_updated, data FROM session_message "
                 "WHERE type='assistant' AND time_created >= ? ORDER BY time_created DESC LIMIT 300",
@@ -93,10 +149,11 @@ def opencode_live_usage(provider_id: str, window_hours: int = 24) -> dict[str, A
 def opencode_active_context() -> dict[str, str]:
     """Read OpenCode's most recent active agent/mode and provider from opencode.db & model.json."""
     out = {"agent": "", "mode": "", "provider": ""}
-    db_path = Path.home() / ".local" / "share" / "opencode" / "opencode.db"
-    if db_path.is_file():
+    db_path = _find_opencode_db()
+    if db_path:
         try:
-            with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.0) as db:
+            db_uri = f"{db_path.resolve().as_uri()}?mode=ro"
+            with sqlite3.connect(db_uri, uri=True, timeout=1.0) as db:
                 row = db.execute(
                     "SELECT data FROM session_message WHERE type='assistant' ORDER BY time_created DESC LIMIT 1"
                 ).fetchone()
@@ -119,8 +176,8 @@ def opencode_active_context() -> dict[str, str]:
         except Exception:
             pass
     if not out["provider"]:
-        mpath = Path.home() / ".local" / "state" / "opencode" / "model.json"
-        if mpath.is_file():
+        mpath = _find_opencode_model_state()
+        if mpath:
             try:
                 recent = (json.loads(mpath.read_text(encoding="utf-8")).get("recent") or [])
                 if recent and isinstance(recent[0], dict):
@@ -131,9 +188,9 @@ def opencode_active_context() -> dict[str, str]:
 
 
 def sync_master_to_opencode(master_id: str, masters_config_path: Path | None = None) -> tuple[bool, str]:
-    """Update ~/.config/opencode/opencode.json so OpenCode uses the Master chosen in the widget."""
-    oc_path = Path.home() / ".config" / "opencode" / "opencode.json"
-    if not oc_path.is_file():
+    """Update opencode.json so OpenCode uses the Master chosen in the widget."""
+    oc_path = _find_opencode_config()
+    if not oc_path:
         return False, "opencode.json not found"
     masters_cfg = load_masters_config(masters_config_path).get("masters", {})
     info = masters_cfg.get(master_id)
@@ -143,7 +200,7 @@ def sync_master_to_opencode(master_id: str, masters_config_path: Path | None = N
     try:
         cfg = json.loads(oc_path.read_text(encoding="utf-8"))
         cfg["model"] = model_ref
-        for agent_name in ("fleet-plan", "fleet-execute", "fleet-analyze"):
+        for agent_name in ("fleet-plan", "fleet-execute", "fleet-analyze", "fleet-fast"):
             if isinstance(cfg.get("agents", {}).get(agent_name), dict):
                 cfg["agents"][agent_name]["model"] = model_ref
         tmp = oc_path.with_suffix(".json.tmp")
@@ -153,18 +210,27 @@ def sync_master_to_opencode(master_id: str, masters_config_path: Path | None = N
         return False, str(exc)
 
     # Also notify running OpenCode server if available (non-blocking)
-    for cli in (shutil.which("opencode"), str(Path.home() / ".opencode" / "bin" / "opencode")):
-        if cli and Path(cli).is_file():
-            try:
-                subprocess.Popen([cli, "reload"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                break
-            except Exception:
-                pass
+    cli = _find_opencode_cli()
+    if cli:
+        try:
+            kwargs: dict[str, Any] = {
+                "stdin": subprocess.DEVNULL,
+                "stdout": subprocess.DEVNULL,
+                "stderr": subprocess.DEVNULL,
+            }
+            if os.name == "nt":
+                kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            subprocess.Popen([cli, "reload"], **kwargs)
+        except Exception:
+            pass
     return True, f"Synced OpenCode model -> {model_ref}"
 
 
 def codex_limits() -> dict[str, Any]:
     """Query Codex app-server with unbuffered os.read() so it never deadlocks."""
+    if os.name == "nt":
+        # Windows selectors only support sockets, not subprocess pipes; skip gracefully
+        return {}
     codex_bin = find_codex_binary()
     if not shutil.which(codex_bin) and not Path(codex_bin).is_file():
         return {}
