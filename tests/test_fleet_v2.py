@@ -16,7 +16,12 @@ if str(ROOT) not in sys.path:
 from orchestrator.state import FleetStateStore
 from node.node_agent import NodeController
 from mcp_server.planner import PlanStore
-from mcp_server.executor import FleetExecutor
+from mcp_server.executor import (
+    FleetExecutor,
+    MAX_TOTAL_CONTEXT_CHARS,
+    _build_context_blobs,
+    extract_files,
+)
 from mcp_server.server import TOOLS, handle_tool_call
 
 
@@ -202,7 +207,390 @@ class FleetV2Tests(unittest.TestCase):
             self.assertEqual(lines[0]["result"]["serverInfo"]["name"], "fleet-v2")
             self.assertEqual(len(lines[1]["result"]["tools"]), len(TOOLS))
         finally:
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
             proc.wait(timeout=5)
+
+    def test_extract_files_hardening_and_normalization(self):
+        # Unclosed final ===FILE:=== block and ./ prefix normalization
+        raw = "===FILE: ./src/a.js===\nexport const a = 1;\n===END_FILE===\n===FILE: tests/a.test.js===\nconsole.log(1);"
+        out = extract_files(raw, ["src/a.js", "tests/a.test.js"])
+        self.assertIn("src/a.js", out)
+        self.assertIn("tests/a.test.js", out)
+        self.assertIn("export const a = 1;", out["src/a.js"])
+
+        # Markdown heading + fenced code block fallback for multi-file output
+        raw_md = "## File: src/x.js\n```js\nexport const x = 2;\n```\n\n**tests/x.test.js**\n```js\nconsole.log(2);\n```"
+        out_md = extract_files(raw_md, ["src/x.js", "tests/x.test.js"])
+        self.assertEqual(set(out_md.keys()), {"src/x.js", "tests/x.test.js"})
+
+    def test_context_budget_truncates_large_files(self):
+        with tempfile.TemporaryDirectory() as ws:
+            big = Path(ws) / "big.json"
+            big.write_text("x" * 66500, encoding="utf-8")
+            blobs = _build_context_blobs(Path(ws), [], ["big.json"])
+            self.assertEqual(len(blobs), 1)
+            self.assertLessEqual(len(blobs[0]), MAX_TOTAL_CONTEXT_CHARS + 100)
+            self.assertIn("TRUNCATED", blobs[0])
+
+    def test_strict_node_non_coding_filter_and_escalation_model(self):
+        with tempfile.TemporaryDirectory() as ws:
+            fake_nodes = [
+                {
+                    "id": "lenovo-i9",
+                    "name": "Lenovo_P14-i9",
+                    "online": True,
+                    "agent_online": True,
+                    "enabled_by_user": True,
+                    "orchestrator_control_enabled": True,
+                    "ollama_status": "active",
+                    "ollama_url": "http://10.206.180.49:11434",
+                    "installed_models": ["qwen2.5-coder:7b", "hf.co/mradermacher/BlenderLLM-GGUF:Q5_K_M"],
+                    "loaded_models": ["qwen2.5-coder:7b"],
+                },
+                {
+                    "id": "asus-tuf",
+                    "name": "ASUS-TUF",
+                    "online": True,
+                    "agent_online": True,
+                    "enabled_by_user": True,
+                    "orchestrator_control_enabled": True,
+                    "ollama_status": "active",
+                    "ollama_url": "http://127.0.0.1:11434",
+                    "installed_models": ["devstral-small-2:24b"],
+                    "loaded_models": ["devstral-small-2:24b"],
+                },
+            ]
+
+            class FakeClient:
+                def get_all_nodes(self):
+                    return fake_nodes
+                def node_action(self, nid, action, **kw):
+                    return {"ok": True}
+
+            called = []
+            def fake_chat(node, model, messages, timeout):
+                called.append((node["id"], model))
+                return "no delimiters at all"
+
+            ex = FleetExecutor(FakeClient(), chat_fn=fake_chat)
+            res = ex.execute_task(
+                instruction="Write a.py",
+                workspace_dir=ws,
+                target_files=["a.py"],
+                preferred_node="lenovo-i9",
+                max_retries=2,
+                strict_node=True,
+                task_id="test-strict",
+            )
+            self.assertEqual(res["status"], "escalate_to_master")
+            # Stayed strictly on lenovo-i9 and never picked BlenderLLM
+            self.assertEqual(called, [("lenovo-i9", "qwen2.5-coder:7b")])
+            # Preserves node & model on escalation
+            self.assertEqual(res["node"], "lenovo-i9")
+            self.assertEqual(res["model"], "qwen2.5-coder:7b")
+
+    def test_plan_store_accepts_escalate_to_master(self):
+        with tempfile.TemporaryDirectory() as ws:
+            ps = PlanStore(ws)
+            ps.save_plan(
+                title="Escalation status test",
+                summary="Verify plan status transitions",
+                tasks=[{"id": "t1", "instruction": "Write x.py", "target_files": ["x.py"]}],
+                checklist=[],
+            )
+            ps.update_task("t1", status="escalate_to_master", last_worker="lenovo-i9:qwen2.5-coder:7b")
+            self.assertEqual(ps.load_plan()["status"], "executed")
+
+    def test_smoke_test_tool(self):
+        fake_nodes = [
+            {
+                "id": "lenovo-i9",
+                "name": "Lenovo_P14-i9",
+                "online": True,
+                "agent_online": True,
+                "enabled_by_user": True,
+                "orchestrator_control_enabled": True,
+                "ollama_status": "active",
+                "ollama_url": "http://10.206.180.49:11434",
+                "installed_models": ["qwen2.5-coder:7b"],
+                "loaded_models": ["qwen2.5-coder:7b"],
+            }
+        ]
+
+        class FakeClient:
+            def get_all_nodes(self):
+                return fake_nodes
+            def node_action(self, nid, action, **kw):
+                return {"ok": True}
+
+        ex = FleetExecutor(
+            FakeClient(),
+            chat_fn=lambda n, m, msgs, t: "===FILE: hello.txt===\nSMOKE_OK\n===END_FILE===\n",
+        )
+        out = handle_tool_call("fleet_smoke_test", {}, FakeClient(), ex)
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["passed"], 1)
+        self.assertEqual(out["results"][0]["model"], "qwen2.5-coder:7b")
+
+    def test_next_mode_hint_and_sync_agent_to_opencode(self):
+        from orchestrator.fleet_client import sync_agent_to_opencode
+
+        with tempfile.TemporaryDirectory() as td:
+            st = FleetStateStore(state_path=Path(td) / "fleet_state.json")
+            st.update(next_mode_hint="fix-execute")
+            self.assertEqual(st.read()["next_mode_hint"], "fix-execute")
+
+            oc = Path(td) / "opencode.json"
+            oc.write_text(json.dumps({"default_agent": "fleet-execute"}), encoding="utf-8")
+            ok, msg = sync_agent_to_opencode("fleet-plan", oc_path=oc)
+            self.assertTrue(ok, msg)
+            self.assertEqual(json.loads(oc.read_text(encoding="utf-8"))["default_agent"], "fleet-plan")
+            ok_bad, _ = sync_agent_to_opencode("fleet-fast", oc_path=oc)
+            self.assertFalse(ok_bad)
+
+    def test_antigravity_bridge_status_and_escalation(self):
+        from mcp_server.antigravity_bridge import (
+            AntigravityBridge,
+            _looks_like_quota_error,
+            _remaining_cooldown,
+            _reset_cooldown,
+            _trip_cooldown,
+            sdk_status,
+        )
+
+        _reset_cooldown()
+        st = sdk_status()
+        self.assertIn("available", st)
+        self.assertIn("backend", st)
+        self.assertIn("agy_installed", st)
+        self.assertIn("sdk_installed", st)
+        self.assertIn("api_key_set", st)
+        self.assertTrue(_looks_like_quota_error("HTTP 429 quota exceeded"))
+        _trip_cooldown(30.0)
+        self.assertGreater(_remaining_cooldown(), 0.0)
+        _reset_cooldown()
+
+        with tempfile.TemporaryDirectory() as ws:
+            ps = PlanStore(ws)
+            ps.save_plan(
+                title="AGY escalation test",
+                summary="Test bridge updates plan",
+                tasks=[{"id": "t1", "instruction": "Write mul.py", "target_files": ["mul.py"]}],
+                checklist=[],
+            )
+            bridge = AntigravityBridge(
+                runner_fn=lambda p, s, t: "===FILE: mul.py===\ndef mul(a, b): return a * b\n===END_FILE===\n"
+            )
+            res = handle_tool_call(
+                "fleet_escalate_antigravity",
+                {
+                    "task_id": "t1",
+                    "instruction": "Implement mul(a, b)",
+                    "workspace_dir": ws,
+                    "target_files": ["mul.py"],
+                    "verify_cmd": "python3 -c 'import mul; assert mul.mul(3, 4) == 12'",
+                },
+                None,  # type: ignore[arg-type]
+                None,  # type: ignore[arg-type]
+                bridge=bridge,
+            )
+            self.assertEqual(res["status"], "passed")
+            self.assertEqual(res["provider"], "agy-cli")
+            self.assertTrue((Path(ws) / "mul.py").is_file())
+            self.assertEqual(ps.load_plan()["tasks"][0]["last_worker"], "agy-cli")
+            self.assertEqual(ps.load_plan()["status"], "executed")
+
+            # Path outside workspace rejected
+            bad = bridge.escalate_task("x", ws, ["/etc/passwd"])
+            self.assertEqual(bad["status"], "error")
+
+    def test_plan_roles_assignments_and_partial_batch(self):
+        with tempfile.TemporaryDirectory() as ws:
+            ps = PlanStore(ws)
+            plan = ps.save_plan(
+                title="Multi-role plan",
+                summary="Test roles, empty default endpoints, and subset selection",
+                tasks=[
+                    {"id": "t1", "title": "Build API", "role": "coding", "skills_needed": ["python", "tests"], "target_files": ["api.py"]},
+                    {"id": "t2", "title": "3D Scene", "role": "graphics", "skills_needed": ["bpy"], "target_files": ["scene.py"]},
+                    {"id": "t3", "title": "Verify All", "role": "analyzer", "skills_needed": ["qa"], "target_files": ["qa.py"]},
+                ],
+                checklist=[],
+            )
+            self.assertEqual(plan["tasks"][0]["role"], "coding")
+            self.assertEqual(plan["tasks"][0]["skills_needed"], ["python", "tests"])
+            self.assertEqual(plan["tasks"][0]["assigned_endpoints"], [])
+            self.assertEqual(plan["tasks"][1]["role"], "graphics")
+            self.assertEqual(plan["tasks"][2]["role"], "analyzer")
+            self.assertEqual(len(ps.pending_tasks()), 3)
+
+            # User assigns 2 of 3 tasks and selects only those 2 for batch 1
+            ps.save_assignments(
+                {"t1": ["lenovo-i9"], "t2": ["agy-cli", "deepseek"], "t3": []},
+                selected_task_ids=["t1", "t2"],
+            )
+            saved = ps.load_plan()
+            self.assertEqual(saved["selected_task_ids"], ["t1", "t2"])
+            self.assertEqual(saved["tasks"][0]["assigned_endpoints"], ["lenovo-i9"])
+            # Strictly 1 endpoint per task (extra endpoints trimmed)
+            self.assertEqual(saved["tasks"][1]["assigned_endpoints"], ["agy-cli"])
+            self.assertEqual(saved["tasks"][2]["assigned_endpoints"], [])
+
+    def test_checklist_assignments_and_task_redo(self):
+        with tempfile.TemporaryDirectory() as ws:
+            ps = PlanStore(ws)
+            plan = ps.save_plan(
+                title="Analyze assignment test",
+                summary="Test check endpoint assignment and task redo",
+                tasks=[{"id": "t1", "title": "API", "role": "coding", "target_files": ["api.py"]}],
+                checklist=[
+                    {"id": "c1", "description": "Unit tests pass", "verify_cmd": "true", "task_id": "t1"},
+                    {"id": "c2", "description": "Lint passes", "verify_cmd": "false", "task_id": "t1"},
+                ],
+            )
+            self.assertEqual(plan["checklist"][0]["assigned_endpoints"], [])
+            ps.save_checklist_assignments(
+                {"c1": ["lenovo-i9"], "c2": ["agy-cli"]},
+                selected_check_ids=["c2"],
+                recovery_actions={"c2": "redo"},
+            )
+            saved = ps.load_plan()
+            self.assertEqual(saved["selected_check_ids"], ["c2"])
+            self.assertEqual(saved["checklist"][1]["assigned_endpoints"], ["agy-cli"])
+            self.assertEqual(saved["checklist"][1]["recovery_action"], "redo")
+
+            ps.update_task("t1", status="passed")
+            ps.reset_task_for_redo("t1", new_endpoints=["nemotron"])
+            redo_plan = ps.load_plan()
+            self.assertEqual(redo_plan["tasks"][0]["status"], "pending")
+            self.assertEqual(redo_plan["tasks"][0]["assigned_endpoints"], ["nemotron"])
+            self.assertIn("t1", redo_plan["selected_task_ids"])
+
+    def test_history_log_metrics_and_recommendations(self):
+        from mcp_server.history_log import get_history_summary, recommend_endpoints, record_outcome
+
+        with tempfile.TemporaryDirectory() as td:
+            hp = Path(td) / "task_history.jsonl"
+            sp = Path(td) / "task_history_summary.json"
+            record_outcome(phase="execute", task_id="t1", role="coding", endpoint="lenovo-i9", model="qwen2.5-coder:7b", status="passed", elapsed_s=12.0, attempts=1, history_path=hp, summary_path=sp)
+            record_outcome(phase="execute", task_id="t2", role="coding", endpoint="lenovo-i9", model="qwen2.5-coder:7b", status="failed", elapsed_s=48.0, attempts=2, history_path=hp, summary_path=sp)
+            record_outcome(phase="execute", task_id="t3", role="coding", endpoint="agy-cli", model="agy-cli", status="passed", elapsed_s=8.0, attempts=1, history_path=hp, summary_path=sp)
+
+            coding = get_history_summary("coding", summary_path=sp)["entries"]
+            self.assertEqual(len(coding), 2)
+            # agy-cli (100% @ 8s) ranks ahead of lenovo-i9 (50% @ 30s)
+            self.assertEqual(coding[0]["endpoint"], "agy-cli")
+            self.assertEqual(coding[0]["success_rate"], 100.0)
+            self.assertEqual(coding[1]["endpoint"], "lenovo-i9")
+            self.assertEqual(coding[1]["failure_rate"], 50.0)
+            self.assertEqual(coding[1]["avg_elapsed_s"], 30.0)
+
+            recs = recommend_endpoints("coding", available_endpoint_ids=["lenovo-i9"], top_k=1, summary_path=sp)
+            self.assertEqual(len(recs), 1)
+            self.assertEqual(recs[0]["endpoint"], "lenovo-i9")
+            self.assertEqual(len(hp.read_text(encoding="utf-8").splitlines()), 3)
+
+    def test_live_status_report_tags_and_autoupdate(self):
+        with tempfile.TemporaryDirectory() as ws:
+            ps = PlanStore(ws)
+            ps.save_plan(
+                title="Status Report Test",
+                summary="Verify all required tags",
+                tasks=[
+                    {"id": "t1", "title": "Build core", "role": "coding", "target_files": ["core.py"]},
+                    {"id": "t2", "title": "Build UI", "role": "graphics", "target_files": ["ui.py"]},
+                    {"id": "t3", "title": "Fix bug", "role": "coding", "target_files": ["fix.py"]},
+                ],
+                checklist=[
+                    {"id": "c1", "description": "Core passes", "verify_cmd": "true", "task_id": "t1"},
+                    {"id": "c2", "description": "UI passes", "verify_cmd": "false", "task_id": "t2"},
+                ],
+            )
+            ps.update_task("t1", status="running", attempts=1)
+            md = ps.status_path.read_text(encoding="utf-8")
+            self.assertIn("ONGOING", md)
+
+            ps.update_task("t1", status="passed", attempts=2, last_worker="lenovo-i9:qwen2.5-coder:7b")
+            ps.update_task("t2", status="verify_failed", attempts=2, last_error="AssertionError")
+            ps.reset_task_for_redo("t3", new_endpoints=["agy-cli"])
+            ps.update_checklist_item("c1", "passed", "ok")
+            ps.update_checklist_item("c2", "failed", "exit 1")
+
+            md2 = ps.status_path.read_text(encoding="utf-8")
+            self.assertIn("CORRECTLY COMPLETED", md2)
+            self.assertIn("RETRY (try #2)", md2)
+            self.assertIn("PARTIALLY COMPLETED (HAS BUGS)", md2)
+            self.assertIn("BUG FIX (try #1)", md2)
+            self.assertIn("VERIFIED", md2)
+            self.assertIn("VALIDATION FAILED", md2)
+
+    def test_fleet_assign_chooser_tool(self):
+        with tempfile.TemporaryDirectory() as ws:
+            st = FleetStateStore(state_path=Path(ws) / "state.json")
+
+            class FakeClient:
+                def __init__(self):
+                    self.store = st
+
+            fc = FakeClient()
+            missing = handle_tool_call("fleet_open_assign_chooser", {"workspace_dir": ws}, fc, None)  # type: ignore[arg-type]
+            self.assertFalse(missing["ok"])
+
+            ps = PlanStore(ws)
+            ps.save_plan(
+                title="Iterative batch",
+                summary="Test chooser",
+                tasks=[{"id": "t1", "title": "T1"}, {"id": "t2", "title": "T2"}],
+                checklist=[{"id": "c1", "description": "C1", "task_id": "t1"}],
+            )
+            ok = handle_tool_call("fleet_open_assign_chooser", {"workspace_dir": ws}, fc, None)  # type: ignore[arg-type]
+            self.assertTrue(ok["ok"])
+            self.assertEqual(ok["pending_tasks"], 2)
+            self.assertEqual(ok["open_checks"], 1)
+            self.assertEqual(st.read()["active_mode"], "assign")
+            self.assertEqual(st.read()["next_mode_hint"], "assign-chooser")
+
+    def test_agy_review_check_verdict_parsing(self):
+        from mcp_server.antigravity_bridge import AntigravityBridge
+
+        b_pass = AntigravityBridge(runner_fn=lambda p, s, t: "PASSED\nAll exports verified.")
+        self.assertEqual(b_pass.review_check("check exports", "/tmp")["status"], "passed")
+
+        b_fail = AntigravityBridge(runner_fn=lambda p, s, t: "FAILED\nMissing handle_error().")
+        r_fail = b_fail.review_check("check error handling", "/tmp")
+        self.assertEqual(r_fail["status"], "failed")
+        self.assertIn("Missing handle_error", r_fail["evidence"])
+
+        b_amb = AntigravityBridge(runner_fn=lambda p, s, t: "Looks mostly okay maybe.")
+        self.assertEqual(b_amb.review_check("check style", "/tmp")["status"], "manual_review")
+
+    def test_execute_batch_blocks_unmet_depends_on(self):
+        with tempfile.TemporaryDirectory() as ws:
+            st = FleetStateStore(state_path=Path(ws) / "state.json")
+
+            class FakeClient:
+                def __init__(self):
+                    self.store = st
+                def get_all_nodes(self):
+                    return []
+
+            ps = PlanStore(ws)
+            ps.save_plan(
+                title="Deps test",
+                summary="Verify backend depends_on guard",
+                tasks=[
+                    {"id": "t1", "title": "Base", "target_files": ["base.py"]},
+                    {"id": "t2", "title": "Child", "depends_on": ["t1"], "target_files": ["child.py"]},
+                ],
+                checklist=[],
+            )
+            res = handle_tool_call("fleet_execute_batch", {"workspace_dir": ws, "task_ids": ["t2"]}, FakeClient(), FleetExecutor(FakeClient()))  # type: ignore[arg-type]
+            self.assertEqual(res["total"], 1)
+            self.assertEqual(res["results"][0]["task_id"], "t2")
+            self.assertEqual(res["results"][0]["status"], "blocked_by_dependency")
 
 
 if __name__ == "__main__":

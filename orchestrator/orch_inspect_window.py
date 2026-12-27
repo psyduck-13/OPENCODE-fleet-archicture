@@ -12,8 +12,16 @@ from typing import Any
 
 from PySide6 import QtCore as C, QtWidgets as W
 
+from mcp_server.antigravity_bridge import sdk_status as agy_sdk_status
 from orchestrator.app_launcher import ensure_domain_app, probe_all_domains
-from orchestrator.fleet_client import FleetClient, codex_limits, opencode_active_context
+from orchestrator.current_status_window import CurrentStatusWindow
+from orchestrator.fleet_client import (
+    FleetClient,
+    codex_limits,
+    opencode_active_context,
+    sync_agent_to_opencode,
+    sync_enabled_endpoints_to_opencode,
+)
 from orchestrator.orch_graph_window import OrchGraphWindow
 from orchestrator.ui_gauges import MasterRingGauge, RadialGauge
 
@@ -236,11 +244,22 @@ class OrchInspectWindow(W.QWidget):
         hdr.addWidget(t)
         self.mode_badge = W.QLabel("PLAN")
         hdr.addWidget(self.mode_badge)
+        self.agy_badge = W.QLabel("AGY: —")
+        self.agy_badge.setStyleSheet("background: #1E293B; color: #94A3B8; border-radius: 4px; padding: 1px 6px; font-size: 9px; font-weight: 700;")
+        self.agy_badge.setToolTip("Antigravity CLI bridge status")
+        hdr.addWidget(self.agy_badge)
         hdr.addStretch(1)
         self.abort_btn = W.QPushButton("Stop Run")
         self.abort_btn.setStyleSheet("QPushButton { background: #7F1D1D; border-color: #EF4444; color: #FEE2E2; padding: 2px 6px; } QPushButton:hover { background: #991B1B; }")
-        self.abort_btn.clicked.connect(self.on_abort_workflow)
+        self.abort_btn.clicked.connect(self._on_abort_with_ack)
         hdr.addWidget(self.abort_btn)
+        self.clear_flag_btn = W.QPushButton("Clear Flag")
+        self.clear_flag_btn.setToolTip("Clear ~/.config/fleet-v2/abort.flag so new runs can proceed")
+        self.clear_flag_btn.setStyleSheet("QPushButton { background: #1E293B; border: 1px solid #475569; color: #CBD5E1; padding: 2px 6px; } QPushButton:hover { border-color: #22C55E; color: #DCFCE7; }")
+        self.clear_flag_btn.clicked.connect(self._on_clear_abort_flag)
+        hdr.addWidget(self.clear_flag_btn)
+        self._abort_flag_path = Path.home() / ".config" / "fleet-v2" / "abort.flag"
+        self._sync_flag_btn_styles()
         close_btn = W.QPushButton("▲")
         close_btn.setToolTip("Slide up to close")
         close_btn.setFixedWidth(24)
@@ -248,39 +267,89 @@ class OrchInspectWindow(W.QWidget):
         hdr.addWidget(close_btn)
         root.addLayout(hdr)
 
-        # Masters row (3 compact cards with circular ring gauges)
+        # 4-Button Widget Menu: Analysis | Configure | Current-Status | Graph View
+        menu_row = W.QHBoxLayout()
+        menu_row.setSpacing(5)
+        self.analysis_btn = W.QPushButton("Analysis")
+        self.analysis_btn.setCheckable(True)
+        self.analysis_btn.setToolTip("Show Probe & Refresh Limit buttons on every endpoint")
+        self.analysis_btn.clicked.connect(self._on_toggle_analysis_mode)
+        self.configure_btn = W.QPushButton("Configure")
+        self.configure_btn.setCheckable(True)
+        self.configure_btn.setToolTip("Show enable/disable toggles for Online & ZeroTier endpoints")
+        self.configure_btn.clicked.connect(self._on_toggle_configure_mode)
+        self.status_btn = W.QPushButton("Current-Status")
+        self.status_btn.setToolTip("Open live GUI Status & Task Report window")
+        self.status_btn.clicked.connect(self._on_open_current_status)
+        self.graph_view_btn = W.QPushButton("Graph View")
+        self.graph_view_btn.setToolTip("Show live Topology Graph (Online left ↔ OpenCode ↔ Local right)")
+        self.graph_view_btn.clicked.connect(self._on_toggle_graph_view)
+        for b in (self.analysis_btn, self.configure_btn, self.status_btn, self.graph_view_btn):
+            menu_row.addWidget(b)
+        root.addLayout(menu_row)
+
+        self.online_warn_lbl = W.QLabel("⚠ No online models enabled — click Configure to enable at least one.")
+        self.online_warn_lbl.setStyleSheet(
+            "background: #78350F; color: #FEF3C7; border: 1px solid #F59E0B; border-radius: 6px; padding: 4px 8px; font-size: 9.5px; font-weight: 700;"
+        )
+        self.online_warn_lbl.hide()
+        root.addWidget(self.online_warn_lbl)
+
+        # SECTION 1: ONLINE MODELS (Nemotron, OpenAI, Antigravity)
+        ol_hdr = W.QLabel("ONLINE MODELS (CLOUD / PRO)")
+        ol_hdr.setObjectName("section")
+        root.addWidget(ol_hdr)
+
         mrow = W.QHBoxLayout()
         mrow.setSpacing(5)
         self.master_widgets: dict[str, tuple[W.QFrame, W.QLabel, MasterRingGauge]] = {}
+        self._analysis_btns: list[W.QWidget] = []
+        self._endpoint_toggles: dict[str, W.QPushButton] = {}
         for mid, label, accent in (
-            ("deepseek", "DeepSeek", "#38BDF8"),
             ("nemotron", "Nemotron", "#91CF42"),
             ("openai", "OpenAI", "#A78BFA"),
+            ("antigravity", "Antigravity", "#22D3EE"),
         ):
             card = W.QFrame()
             card.setObjectName("card")
             card.setCursor(C.Qt.PointingHandCursor)
-            card.mousePressEvent = lambda _e, k=mid: self.on_select_master(k)
+            if mid != "antigravity":
+                card.mousePressEvent = lambda _e, k=mid: self.on_select_master(k)
             cl = W.QHBoxLayout(card)
             cl.setContentsMargins(6, 4, 5, 4)
             cl.setSpacing(4)
             info = W.QVBoxLayout()
             info.setSpacing(2)
+            top_l = W.QHBoxLayout()
+            top_l.setSpacing(3)
             nl = W.QLabel(f"● {label}")
             nl.setStyleSheet("font-weight: 700; font-size: 10px; color: #F8FAFC;")
+            top_l.addWidget(nl)
+            top_l.addStretch(1)
             sl = W.QLabel("—")
             sl.setObjectName("muted")
+            en_btn = W.QPushButton("Orchestration: ON")
+            en_btn.setCheckable(True)
+            en_btn.setChecked(True)
+            en_btn.setToolTip(f"Enable or disable {label} for Orchestration & OpenCode")
+            en_btn.clicked.connect(lambda checked, k=mid: self._on_toggle_online_endpoint(k, checked))
+            en_btn.hide()
+            self._endpoint_toggles[mid] = en_btn
             btns = W.QHBoxLayout()
             btns.setSpacing(2)
             rb = W.QPushButton("↻")
             rb.setFixedWidth(20)
-            rb.clicked.connect(lambda _=False, k=mid: self.on_refresh_master(k))
+            rb.clicked.connect(lambda _=False, k=mid: self.on_refresh_master(k) if k != "antigravity" else self.poll_async())
             pb = W.QPushButton("Prb")
-            pb.clicked.connect(lambda _=False, k=mid: self.on_probe_master(k))
+            pb.clicked.connect(lambda _=False, k=mid: self.on_probe_master(k) if k != "antigravity" else self.poll_async())
+            rb.hide()
+            pb.hide()
+            self._analysis_btns.extend([rb, pb])
             btns.addWidget(rb)
             btns.addWidget(pb)
-            info.addWidget(nl)
+            info.addLayout(top_l)
             info.addWidget(sl)
+            info.addWidget(en_btn)
             info.addLayout(btns)
             cl.addLayout(info, 1)
             ring = MasterRingGauge(accent, 42)
@@ -288,6 +357,49 @@ class OrchInspectWindow(W.QWidget):
             mrow.addWidget(card)
             self.master_widgets[mid] = (card, sl, ring)
         root.addLayout(mrow)
+
+        # SECTION 2: LOCALLY HOSTED MODELS (DeepSeek DGX + ZeroTier endpoints)
+        ll_hdr = W.QLabel("LOCALLY HOSTED MODELS (ZEROTIER)")
+        ll_hdr.setObjectName("section")
+        root.addWidget(ll_hdr)
+
+        ds_card = W.QFrame()
+        ds_card.setObjectName("card")
+        ds_card.setCursor(C.Qt.PointingHandCursor)
+        ds_card.mousePressEvent = lambda _e: self.on_select_master("deepseek")
+        ds_l = W.QHBoxLayout(ds_card)
+        ds_l.setContentsMargins(6, 4, 5, 4)
+        ds_l.setSpacing(6)
+        ds_btn = W.QPushButton("Orchestration: ON")
+        ds_btn.setCheckable(True)
+        ds_btn.setChecked(True)
+        ds_btn.setToolTip("Enable or disable DeepSeek DGX for Orchestration & OpenCode")
+        ds_btn.clicked.connect(lambda checked: self._on_toggle_online_endpoint("deepseek", checked))
+        ds_btn.hide()
+        self._endpoint_toggles["deepseek"] = ds_btn
+        ds_name = W.QLabel("● DeepSeek DGX")
+        ds_name.setStyleSheet("font-weight: 700; font-size: 10px; color: #F8FAFC;")
+        ds_sl = W.QLabel("—")
+        ds_sl.setObjectName("muted")
+        ds_rb = W.QPushButton("↻")
+        ds_rb.setFixedWidth(22)
+        ds_rb.clicked.connect(lambda: self.on_refresh_master("deepseek"))
+        ds_pb = W.QPushButton("Prb")
+        ds_pb.clicked.connect(lambda: self.on_probe_master("deepseek"))
+        ds_rb.hide()
+        ds_pb.hide()
+        self._analysis_btns.extend([ds_rb, ds_pb])
+        ds_ring = MasterRingGauge("#38BDF8", 38)
+        ds_l.addWidget(ds_name)
+        ds_l.addWidget(ds_sl)
+        ds_l.addStretch(1)
+        ds_l.addWidget(ds_btn)
+        ds_l.addWidget(ds_rb)
+        ds_l.addWidget(ds_pb)
+        ds_l.addWidget(ds_ring)
+        root.addWidget(ds_card)
+        self.master_widgets["deepseek"] = (ds_card, ds_sl, ds_ring)
+        self._status_win: CurrentStatusWindow | None = None
 
         # Work Types / Application MCP row (single tight bar)
         drow = W.QHBoxLayout()
@@ -300,6 +412,22 @@ class OrchInspectWindow(W.QWidget):
             self.domain_btns[did] = b
             drow.addWidget(b)
         root.addLayout(drow)
+
+        # One-Click Mode Switch / Carry-Forward row
+        mrow2 = W.QHBoxLayout()
+        mrow2.setSpacing(5)
+        self.mode_btns: dict[str, W.QPushButton] = {}
+        for mk, mlabel, agent_name in (
+            ("plan", "Plan", "fleet-plan"),
+            ("execute", "Execute", "fleet-execute"),
+            ("analyze", "Analyze", "fleet-analyze"),
+        ):
+            mb = W.QPushButton(mlabel)
+            mb.setToolTip(f"Set default OpenCode mode to {agent_name} and copy handoff trigger")
+            mb.clicked.connect(lambda _=False, k=mk, ag=agent_name: self._on_switch_mode(k, ag))
+            self.mode_btns[mk] = mb
+            mrow2.addWidget(mb)
+        root.addLayout(mrow2)
 
         self.feedback_lbl = W.QLabel("")
         self.feedback_lbl.setStyleSheet("color: #93C5FD; font-size: 9.5px;")
@@ -332,7 +460,39 @@ class OrchInspectWindow(W.QWidget):
         return C.QPoint(geo.right() - PANEL_WIDTH - 14, geo.top() + 12)
 
     def slide_down(self) -> None:
+        self._sync_flag_btn_styles()
         self.adjustSize()
+
+    def _sync_flag_btn_styles(self, cleared_ack: bool = False) -> None:
+        flagged = self._abort_flag_path.is_file()
+        if flagged:
+            self.abort_btn.setText("ABORTED ✓")
+            self.abort_btn.setStyleSheet("QPushButton { background: #B91C1C; border: 1.5px solid #FCA5A5; color: #FFFFFF; padding: 2px 6px; font-weight: 700; }")
+            self.clear_flag_btn.setText("Clear Flag ●")
+            self.clear_flag_btn.setStyleSheet("QPushButton { background: #78350F; border: 1.5px solid #F59E0B; color: #FEF3C7; padding: 2px 6px; font-weight: 700; }")
+        elif cleared_ack:
+            self.abort_btn.setText("Stop Run")
+            self.abort_btn.setStyleSheet("QPushButton { background: #7F1D1D; border: 1px solid #EF4444; color: #FEE2E2; padding: 2px 6px; } QPushButton:hover { background: #991B1B; }")
+            self.clear_flag_btn.setText("Cleared ✓")
+            self.clear_flag_btn.setStyleSheet("QPushButton { background: #14532D; border: 1.5px solid #22C55E; color: #DCFCE7; padding: 2px 6px; font-weight: 700; }")
+        else:
+            self.abort_btn.setText("Stop Run")
+            self.abort_btn.setStyleSheet("QPushButton { background: #7F1D1D; border: 1px solid #EF4444; color: #FEE2E2; padding: 2px 6px; } QPushButton:hover { background: #991B1B; }")
+            self.clear_flag_btn.setText("Clear Flag")
+            self.clear_flag_btn.setStyleSheet("QPushButton { background: #1E293B; border: 1px solid #475569; color: #CBD5E1; padding: 2px 6px; } QPushButton:hover { border-color: #22C55E; color: #DCFCE7; }")
+
+    def _on_abort_with_ack(self) -> None:
+        self.on_abort_workflow()
+        self._sync_flag_btn_styles(cleared_ack=False)
+
+    def _on_clear_abort_flag(self) -> None:
+        try:
+            self._abort_flag_path.unlink(missing_ok=True)
+            self._show_feedback("Abort flag cleared — ready to run next batch.")
+        except Exception as exc:
+            self._show_feedback(f"Failed to clear abort flag: {exc}")
+        self._sync_flag_btn_styles(cleared_ack=True)
+        C.QTimer.singleShot(2500, self._sync_flag_btn_styles)
         target = self._anchor_pos()
         start = C.QPoint(target.x(), target.y() - 36)
         if self._slide_anim and self._slide_anim.state() == C.QAbstractAnimation.Running:
@@ -520,6 +680,7 @@ class OrchInspectWindow(W.QWidget):
                 "all_masters": all_masters,
                 "nodes": nodes,
                 "domains": probe_all_domains(state.get("enabled_domains") or {}),
+                "antigravity": agy_sdk_status(),
                 "codex": self._codex_cache,
             })
 
@@ -534,23 +695,52 @@ class OrchInspectWindow(W.QWidget):
         mbg, mfg = mcols.get(mode, ("#1E3A8A", "#BFDBFE"))
         self.mode_badge.setStyleSheet(f"background: {mbg}; color: {mfg}; border-radius: 4px; padding: 1px 6px; font-size: 9px; font-weight: 700;")
 
+        agy = snap.get("antigravity") or {}
+        if agy.get("available"):
+            self.agy_badge.setText("AGY: READY")
+            self.agy_badge.setStyleSheet("background: #0E4F6E; color: #7DD3FC; border-radius: 4px; padding: 1px 6px; font-size: 9px; font-weight: 700;")
+        elif float(agy.get("cooldown_remaining_s") or 0) > 0:
+            cd = int(round(float(agy["cooldown_remaining_s"])))
+            self.agy_badge.setText(f"AGY: CD {cd}s")
+            self.agy_badge.setStyleSheet("background: #78350F; color: #FDE68A; border-radius: 4px; padding: 1px 6px; font-size: 9px; font-weight: 700;")
+        else:
+            self.agy_badge.setText("AGY: OFF")
+            self.agy_badge.setStyleSheet("background: #1E293B; color: #94A3B8; border-radius: 4px; padding: 1px 6px; font-size: 9px; font-weight: 700;")
+        self.agy_badge.setToolTip(f"{agy.get('message', 'Antigravity bridge')}\nBackend: {agy.get('backend', 'none')}\nPath: {agy.get('agy_cli') or '—'}")
+
         by_id = {m.get("id"): m for m in (snap.get("all_masters") or []) if m.get("id")}
         cx = snap.get("codex") or {}
-        accents = {"deepseek": "#38BDF8", "nemotron": "#91CF42", "openai": "#A78BFA"}
+        en_online = state.get("enabled_online_endpoints") or {}
+        any_online_enabled = any(en_online.get(k, True) for k in ("nemotron", "openai", "antigravity"))
+        self.online_warn_lbl.setVisible(not any_online_enabled)
+        accents = {"deepseek": "#38BDF8", "nemotron": "#91CF42", "openai": "#A78BFA", "antigravity": "#22D3EE"}
         for key, (card, sl, ring) in self.master_widgets.items():
-            m = by_id.get(key) or {}
-            live = m.get("live_usage") or {}
+            en = bool(en_online.get(key, True))
+            tbtn = self._endpoint_toggles.get(key)
+            if tbtn is not None:
+                if tbtn.isChecked() != en:
+                    tbtn.blockSignals(True)
+                    tbtn.setChecked(en)
+                    tbtn.blockSignals(False)
+                self._style_orch_toggle(tbtn, en)
             acc = accents[key]
             sel = key == mid
-            card.setStyleSheet(f"QFrame#card {{ background: {'#16263A' if sel else '#131C27'}; border: 1.5px solid {acc if sel else '#223042'}; border-radius: 8px; }}")
+            card.setStyleSheet(f"QFrame#card {{ background: {'#16263A' if sel else '#131C27'}; border: 1.5px solid {acc if sel else ('#223042' if en else '#1E293B')}; border-radius: 8px; }}")
+            if key == "antigravity":
+                is_ok = bool(agy.get("available"))
+                sl.setText("agy-cli Ready" if is_ok else ("Cooldown" if float(agy.get("cooldown_remaining_s") or 0) > 0 else "Offline"))
+                ring.set_data(100.0 if is_ok else 0.0, "OK" if is_ok else "OFF", "agy", acc, active=is_ok and en)
+                continue
+            m = by_id.get(key) or {}
+            live = m.get("live_usage") or {}
             rate = float(live.get("rate") or 0.0)
             if key == "openai" and "5h_avail" in cx:
                 avail = float(cx.get("5h_avail", 0))
                 sl.setText(f"Wk {cx.get('week_avail', '—')}%")
-                ring.set_data(avail, f"{avail:.0f}%", "5h", acc, active=sel)
+                ring.set_data(avail, f"{avail:.0f}%", "5h", acc, active=sel and en)
             else:
                 sl.setText(f"{live.get('total_requests', 0)} req")
-                ring.set_data(min(100.0, rate / 2.0), f"{rate:.0f}" if rate else "—", "t/s" if rate else "", acc, active=bool(live.get("active")))
+                ring.set_data(min(100.0, rate / 2.0), f"{rate:.0f}" if rate else "—", "t/s" if rate else "", acc, active=bool(live.get("active")) and en)
 
         for d in (snap.get("domains") or []):
             did = str(d.get("id") or "")
@@ -565,6 +755,8 @@ class OrchInspectWindow(W.QWidget):
             self._style_domain_btn(btn, str(d.get("label") or did.title()), en, str(d.get("status") or "stopped"), bool(d.get("app_running")))
             btn.setToolTip(f"{d.get('label', did)} [{str(d.get('status', '')).upper()}]\n{d.get('detail', '')}")
 
+        self._style_mode_btns(mode, str(state.get("next_mode_hint") or ""))
+
         nodes = list(snap.get("nodes") or [])
         nodes.sort(key=lambda n: (0 if n.get("enabled_by_user") else 1, 0 if n.get("online") else 1, str(n.get("name") or n.get("id")).lower()))
         for idx, n in enumerate(nodes):
@@ -578,3 +770,103 @@ class OrchInspectWindow(W.QWidget):
         if self.graph_win is not None:
             self.graph_win.update_state(mid, mode, snap.get("all_masters") or [], nodes)
         self.adjustSize()
+
+    def _style_mode_btns(self, mode_upper: str, next_hint: str) -> None:
+        base_labels = {"plan": "Plan", "execute": "Execute", "analyze": "Analyze"}
+        hint = next_hint.lower()
+        active_key = mode_upper.lower()
+        for key, btn in self.mode_btns.items():
+            label = base_labels[key]
+            is_next = (
+                (hint == "execute" and key == "execute")
+                or (hint == "analyze" and key == "analyze")
+                or (hint == "fix-execute" and key == "execute")
+            )
+            if hint == "fix-execute" and key == "execute":
+                btn.setText("↩ Fix in Execute")
+                btn.setStyleSheet("QPushButton { background: #78350F; border: 1.5px solid #F59E0B; color: #FEF3C7; border-radius: 5px; padding: 2px 5px; font-size: 9.5px; font-weight: 700; }")
+            elif is_next:
+                col = "#22C55E" if key == "execute" else "#A78BFA"
+                bg = "#14532D" if key == "execute" else "#4C1D95"
+                btn.setText(f"▶ {label}")
+                btn.setStyleSheet(f"QPushButton {{ background: {bg}; border: 1.5px solid {col}; color: #F8FAFC; border-radius: 5px; padding: 2px 5px; font-size: 9.5px; font-weight: 700; }}")
+            elif key == active_key:
+                btn.setText(f"● {label}")
+                btn.setStyleSheet("QPushButton { background: #1E3A5F; border: 1px solid #3B82F6; color: #DBEAFE; border-radius: 5px; padding: 2px 5px; font-size: 9.5px; font-weight: 700; }")
+            else:
+                btn.setText(label)
+                btn.setStyleSheet("QPushButton { background: #131C27; border: 1px solid #223042; color: #94A3B8; border-radius: 5px; padding: 2px 5px; font-size: 9.5px; font-weight: 600; }")
+
+    def _on_switch_mode(self, mode_key: str, agent_name: str) -> None:
+        hint = str(self.client.store.read().get("next_mode_hint") or "").lower()
+        target_state_mode = mode_key
+        self.client.store.update(active_mode=target_state_mode, next_mode_hint="")
+        ok, msg = sync_agent_to_opencode(agent_name)
+        triggers = {
+            "plan": "Plan this task and save .fleet/plan.json",
+            "execute": "fix the failing checks in .fleet/plan.json" if hint == "fix-execute" else "go",
+            "analyze": "verify",
+        }
+        trig = triggers.get(mode_key, "")
+        if trig:
+            try:
+                W.QApplication.clipboard().setText(trig)
+            except Exception:
+                pass
+        clip_note = f' · copied "{trig}"' if trig else ""
+        self._show_feedback(f"{msg}{clip_note}" if ok else f"Mode {agent_name}: {msg}{clip_note}")
+        self.poll_async()
+
+    def _style_orch_toggle(self, btn: W.QPushButton, enabled: bool) -> None:
+        is_ds = btn is self._endpoint_toggles.get("deepseek")
+        label = ("Orchestration: ON" if enabled else "Orchestration: OFF") if is_ds else ("Orch: ON" if enabled else "Orch: OFF")
+        if enabled:
+            btn.setText(label)
+            btn.setStyleSheet(
+                "QPushButton { background: #14532D; border: 1px solid #22C55E; color: #DCFCE7; border-radius: 5px; padding: 1px 4px; font-size: 8.5px; font-weight: 700; }"
+                "QPushButton:hover { background: #166534; }"
+            )
+        else:
+            btn.setText(label)
+            btn.setStyleSheet(
+                "QPushButton { background: #1E293B; border: 1px solid #475569; color: #94A3B8; border-radius: 5px; padding: 1px 4px; font-size: 8.5px; font-weight: 700; }"
+                "QPushButton:hover { border-color: #60A5FA; color: #E2E8F0; }"
+            )
+
+    def _on_toggle_analysis_mode(self, checked: bool) -> None:
+        for w in self._analysis_btns:
+            w.setVisible(checked)
+        show_toggles = checked or self.configure_btn.isChecked()
+        for btn in self._endpoint_toggles.values():
+            btn.setVisible(show_toggles)
+        self.adjustSize()
+
+    def _on_toggle_configure_mode(self, checked: bool) -> None:
+        show_toggles = checked or self.analysis_btn.isChecked()
+        for btn in self._endpoint_toggles.values():
+            btn.setVisible(show_toggles)
+        self.adjustSize()
+
+    def _on_toggle_online_endpoint(self, endpoint_id: str, enabled: bool) -> None:
+        st = self.client.store.set_online_endpoint_enabled(endpoint_id, enabled)
+        ok, msg = sync_enabled_endpoints_to_opencode(st.get("enabled_online_endpoints") or {})
+        self._show_feedback(msg if ok else f"Sync error: {msg}")
+        self.poll_async()
+
+    def _on_open_current_status(self) -> None:
+        if self._status_win is None:
+            self._status_win = CurrentStatusWindow(store=self.client.store)
+        self._status_win.refresh()
+        self._status_win.show()
+        self._status_win.raise_()
+        self._status_win.activateWindow()
+
+    def _on_toggle_graph_view(self) -> None:
+        if self.graph_win is None:
+            return
+        if self.graph_win.isVisible():
+            self.graph_win.hide()
+        else:
+            self.graph_win.show()
+            self.graph_win.raise_()
+            self.graph_win.activateWindow()

@@ -14,6 +14,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
 from typing import Any, Callable
 
@@ -23,6 +24,99 @@ from orchestrator.state import atomic_write_json, load_json_safe
 _NODE_STATS_LOCK = threading.Lock()
 _NODE_STATS_PATH = Path.home() / ".config" / "fleet-v2" / "node_stats.json"
 _ABORT_FLAG_PATH = Path.home() / ".config" / "fleet-v2" / "abort.flag"
+_FAILED_RESP_DIR = Path.home() / ".config" / "fleet-v2" / "failed_responses"
+_WS_LOCKS_GUARD = threading.Lock()
+_WS_LOCKS: dict[str, threading.Lock] = {}
+
+MAX_CONTEXT_FILE_CHARS = 6000
+MAX_TOTAL_CONTEXT_CHARS = 12000
+_NON_CODING_MODEL_MARKERS = (
+    "blender",
+    "llava",
+    "bakllava",
+    "moondream",
+    "embed",
+    "nomic-embed",
+    "bge-",
+    "whisper",
+    "tts",
+    "stable-diffusion",
+)
+
+
+def _get_workspace_lock(workspace: Path) -> threading.Lock:
+    key = str(workspace.resolve())
+    with _WS_LOCKS_GUARD:
+        lock = _WS_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _WS_LOCKS[key] = lock
+        return lock
+
+
+def _is_non_coding_model(model: str) -> bool:
+    low = model.lower()
+    return any(tok in low for tok in _NON_CODING_MODEL_MARKERS)
+
+
+def _adaptive_timeout(node_id: str, prompt_chars: int, expected_out_tokens: int = 800, default: int = 120) -> int:
+    """Compute a timeout from measured node tok/s in node_stats.json when available."""
+    if not node_id:
+        return default
+    data = load_json_safe(_NODE_STATS_PATH, {})
+    st = data.get(node_id) if isinstance(data, dict) else None
+    tok_s = float(st.get("tok_s") or 0.0) if isinstance(st, dict) else 0.0
+    if tok_s <= 0:
+        return default
+    prompt_toks = max(1, prompt_chars // 4)
+    # Assume prefill is ~4x generation tok/s; add 2x headroom and clamp to [45s, 300s]
+    prefill_tps = max(1.0, tok_s * 4.0)
+    est_s = (prompt_toks / prefill_tps) + (expected_out_tokens / max(0.5, tok_s))
+    return max(45, min(300, int(est_s * 2.0)))
+
+
+def _log_failed_response(task_id: str, attempt: int, node_id: str, model: str, text: str) -> str:
+    try:
+        _FAILED_RESP_DIR.mkdir(parents=True, exist_ok=True)
+        safe_id = re.sub(r"[^a-zA-Z0-9_.-]+", "_", task_id or "task")
+        fp = _FAILED_RESP_DIR / f"{safe_id}-attempt{attempt}.txt"
+        header = f"# task_id={task_id} attempt={attempt} node={node_id} model={model}\n"
+        fp.write_text(header + (text or ""), encoding="utf-8", errors="replace")
+        return str(fp)
+    except Exception:
+        return ""
+
+
+def _build_context_blobs(workspace: Path, target_files: list[str], context_files: list[str]) -> list[str]:
+    """Build context blobs under strict per-file and total character budgets."""
+    blobs: list[str] = []
+    remaining = MAX_TOTAL_CONTEXT_CHARS
+    ordered = list(dict.fromkeys(list(target_files) + list(context_files)))
+    for rel in ordered:
+        if remaining <= 0:
+            break
+        fp = workspace / rel
+        if not fp.is_file():
+            continue
+        raw = fp.read_text(encoding="utf-8", errors="replace")
+        cap = min(MAX_CONTEXT_FILE_CHARS, remaining)
+        if len(raw) > cap:
+            note = f"\n... [TRUNCATED {len(raw) - cap} chars to fit {MAX_TOTAL_CONTEXT_CHARS}-char budget]"
+            body = raw[:max(0, cap - len(note))] + note
+        else:
+            body = raw
+        blobs.append(f"=== {rel} ===\n{body}")
+        remaining -= len(body)
+    return blobs
+
+
+def _is_unrecoverable_error(exc: Exception) -> bool:
+    if isinstance(exc, urllib.error.HTTPError) and exc.code in (400, 404, 422):
+        return True
+    msg = str(exc).lower()
+    if "connection refused" in msg or "http error 400" in msg or "http error 404" in msg:
+        return True
+    return False
 
 
 def _record_node_tok_s(node_id: str, model: str, completion_tokens: int, elapsed_s: float) -> float:
@@ -64,18 +158,60 @@ def _validate_rel_path(raw: str, workspace: Path) -> str:
     return resolved.relative_to(workspace.resolve()).as_posix()
 
 
+def _normalize_extracted_path(raw: str) -> str:
+    rel = raw.strip().strip("`\"'").replace("\\", "/")
+    while rel.startswith("./"):
+        rel = rel[2:]
+    return rel
+
+
 def extract_files(text: str, target_files: list[str]) -> dict[str, str]:
     found: dict[str, str] = {}
-    pat = re.compile(r"===\s*FILE:\s*([^\n=]+?)\s*===\s*\n(.*?)===\s*END_FILE\s*===", re.DOTALL)
+    pat = re.compile(
+        r"^[ \t]*`?===\s*FILE:\s*([^\n=]+?)\s*===`?[ \t]*\n(.*?)^[ \t]*`?===\s*END_FILE\s*===`?[ \t]*$",
+        re.DOTALL | re.MULTILINE,
+    )
     for m in pat.finditer(text):
-        rel = m.group(1).strip().strip("`\"'")
+        rel = _normalize_extracted_path(m.group(1))
         body = m.group(2)
         fenced = re.fullmatch(r"\s*```[a-zA-Z0-9_+-]*\n(.*?)\n```\s*", body, re.DOTALL)
         if fenced:
             body = fenced.group(1)
         found[rel] = body.rstrip() + "\n"
+    open_pat = re.compile(r"^[ \t]*`?===\s*FILE:\s*([^\n=]+?)\s*===`?[ \t]*\n", re.MULTILINE)
+    open_matches = list(open_pat.finditer(text))
+    if found and len(found) >= len(open_matches):
+        return found
+
+    # Handle an unclosed final ===FILE: ...=== block (e.g., slight output truncation)
+    if open_matches:
+        for idx, m in enumerate(open_matches):
+            rel = _normalize_extracted_path(m.group(1))
+            if rel in found:
+                continue
+            start = m.end()
+            end = open_matches[idx + 1].start() if idx + 1 < len(open_matches) else len(text)
+            body = re.sub(r"^[ \t]*`?===\s*END_FILE\s*===`?[ \t]*$", "", text[start:end], flags=re.MULTILINE)
+            fenced = re.fullmatch(r"\s*```[a-zA-Z0-9_+-]*\n(.*?)\n```\s*", body, re.DOTALL)
+            if fenced:
+                body = fenced.group(1)
+            found[rel] = body.rstrip() + "\n"
+        if found:
+            return found
+
+    # Fallback: match heading/bold filename labels immediately followed by a fenced code block
+    md_pat = re.compile(
+        r"(?:^|\n)[ \t]*(?:#{1,4}\s*(?:File:\s*)?|\*\*(?:File:\s*)?|`?)([A-Za-z0-9_./-]+\.[A-Za-z0-9_-]+)(?:`?|\*\*)[ \t]*:?\s*\n+```[a-zA-Z0-9_+-]*\n(.*?)\n```",
+        re.DOTALL,
+    )
+    target_norm = {_normalize_extracted_path(t): t for t in target_files}
+    for m in md_pat.finditer(text):
+        rel = _normalize_extracted_path(m.group(1))
+        if rel in target_norm:
+            found[target_norm[rel]] = m.group(2).rstrip() + "\n"
     if found:
         return found
+
     if len(target_files) == 1:
         fences = re.findall(r"```[a-zA-Z0-9_+-]*\n(.*?)\n```", text, re.DOTALL)
         if fences:
@@ -192,30 +328,38 @@ class FleetExecutor:
         eligible: list[dict[str, Any]],
         preferred_node: str = "",
         preferred_model: str = "",
+        strict_node: bool = False,
     ) -> list[tuple[dict[str, Any], str]]:
-        """Ordered (node, model) attempts: preferred first, then alternate models/nodes."""
+        """Ordered (node, model) attempts: preferred first, then alternate coding models/nodes."""
         pairs: list[tuple[dict[str, Any], str]] = []
         seen: set[tuple[str, str]] = set()
 
-        def add(n: dict[str, Any], m: str) -> None:
+        def add(n: dict[str, Any], m: str, allow_non_coding: bool = False) -> None:
             key = (n["id"], m)
-            if m and m in (n.get("installed_models") or []) and key not in seen:
-                seen.add(key)
-                pairs.append((n, m))
+            if not m or m not in (n.get("installed_models") or []) or key in seen:
+                return
+            if not allow_non_coding and _is_non_coding_model(m):
+                return
+            seen.add(key)
+            pairs.append((n, m))
+
+        pool = eligible
+        if strict_node and preferred_node:
+            pool = [n for n in eligible if n["id"] == preferred_node or n["name"] == preferred_node]
 
         if preferred_node:
-            for n in eligible:
+            for n in pool:
                 if n["id"] == preferred_node or n["name"] == preferred_node:
                     if preferred_model:
-                        add(n, preferred_model)
+                        add(n, preferred_model, allow_non_coding=True)
                     for lm in n.get("loaded_models") or []:
                         add(n, lm)
-        # Prefer already-loaded models across all eligible nodes first
-        for n in eligible:
+        # Prefer already-loaded coding models across candidate pool first
+        for n in pool:
             for lm in n.get("loaded_models") or []:
                 add(n, lm)
-        # Then alternate installed models for retry/escalation
-        for n in eligible:
+        # Then alternate installed coding models for retry/escalation
+        for n in pool:
             for im in n.get("installed_models") or []:
                 add(n, im)
         return pairs
@@ -233,6 +377,7 @@ class FleetExecutor:
         auto_apply: bool = True,
         task_id: str = "task",
         caller_label: str = "opencode-orchestrator",
+        strict_node: bool = False,
     ) -> dict[str, Any]:
         workspace = Path(workspace_dir).resolve()
         if not workspace.is_dir():
@@ -248,38 +393,59 @@ class FleetExecutor:
             return {
                 "status": "escalate_to_master",
                 "task_id": task_id,
+                "node": preferred_node,
+                "model": preferred_model,
                 "reason": "No online, enabled, unlocked Ollama nodes available.",
             }
 
-        candidates = self._build_candidates(eligible, preferred_node, preferred_model)
+        candidates = self._build_candidates(
+            eligible,
+            preferred_node,
+            preferred_model,
+            strict_node=strict_node,
+        )
         if not candidates:
             return {
                 "status": "escalate_to_master",
                 "task_id": task_id,
+                "node": preferred_node,
+                "model": preferred_model,
                 "reason": "No eligible node/model pairs available.",
             }
 
-        # Build compact context blobs
-        blobs: list[str] = []
-        for rel in list(dict.fromkeys(clean_context + clean_targets)):
-            fp = workspace / rel
-            if fp.is_file():
-                body = fp.read_text(encoding="utf-8", errors="replace")[:20000]
-                blobs.append(f"=== {rel} ===\n{body}")
+        blobs = _build_context_blobs(workspace, clean_targets, clean_context)
+        ws_lock = _get_workspace_lock(workspace)
 
         history: list[dict[str, Any]] = []
         feedback = ""
+        last_node_id = candidates[0][0]["id"]
+        last_model = candidates[0][1]
         total_attempts = max(1, min(6, max_retries + 1))
+
+        system_prompt = (
+            "You are a precise software engineering worker. "
+            "Output ONLY complete file contents using this exact delimiter format:\n"
+            "===FILE: src/example.js===\n"
+            "export const ok = true;\n"
+            "===END_FILE===\n"
+            "Do not omit ===FILE: ...=== or ===END_FILE===. Do not wrap markers in commentary."
+        )
 
         for attempt in range(total_attempts):
             if _ABORT_FLAG_PATH.is_file():
                 return {
                     "status": "aborted",
                     "task_id": task_id,
+                    "node": last_node_id,
+                    "model": last_model,
                     "attempts": history,
                     "reason": "Workflow terminated from Orchestrator UI.",
                 }
+            if strict_node and attempt >= len(candidates):
+                break
             node, model = candidates[min(attempt, len(candidates) - 1)]
+            last_node_id = node["id"]
+            last_model = model
             # Claim node live so its widget shows who is using it
             if node.get("agent_online"):
                 self.client.node_action(node["id"], "claim", user=caller_label, task=f"{task_id} ({model})")
@@ -295,25 +461,37 @@ class FleetExecutor:
                     user_msg += f"\n\nPREVIOUS ATTEMPT FAILED — FIX THESE ISSUES:\n{feedback}"
 
                 messages = [
-                    {"role": "system", "content": "You are a precise software engineering worker. Return complete file contents in ===FILE: path=== blocks."},
+                    {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_msg},
                 ]
+                call_timeout = _adaptive_timeout(node["id"], len(user_msg) + len(system_prompt))
                 t0 = time.monotonic()
-                text = self._call_ollama(node, model, messages)
+                text = self._call_ollama(node, model, messages, timeout=call_timeout)
                 elapsed = round(time.monotonic() - t0, 2)
                 extracted = extract_files(text, clean_targets)
                 generated = {p: extracted[p] for p in clean_targets if p in extracted}
                 missing = [p for p in clean_targets if p not in generated]
                 if missing:
-                    feedback = f"Missing required target file blocks: {', '.join(missing)}"
-                    history.append({"attempt": attempt + 1, "node": node["id"], "model": model, "elapsed_s": elapsed, "status": "missing_files", "error": feedback})
+                    log_path = _log_failed_response(task_id, attempt + 1, node["id"], model, text)
+                    suffix = f" (raw logged: {log_path})" if log_path else ""
+                    feedback = f"Missing required target file blocks: {', '.join(missing)}{suffix}"
+                    history.append({
+                        "attempt": attempt + 1,
+                        "node": node["id"],
+                        "model": model,
+                        "elapsed_s": elapsed,
+                        "status": "missing_files",
+                        "error": feedback,
+                        "raw_log": log_path,
+                    })
                     continue
 
-                ok, verify_out = _run_verify(workspace, generated, verify_cmd)
-                if ok:
-                    if auto_apply:
+                with ws_lock:
+                    ok, verify_out = _run_verify(workspace, generated, verify_cmd)
+                    if ok and auto_apply:
                         for rel, content in generated.items():
                             _atomic_write_text(workspace / rel, content)
+                if ok:
                     history.append({"attempt": attempt + 1, "node": node["id"], "model": model, "elapsed_s": elapsed, "status": "passed"})
                     return {
                         "status": "passed",
@@ -330,7 +508,17 @@ class FleetExecutor:
                 history.append({"attempt": attempt + 1, "node": node["id"], "model": model, "elapsed_s": elapsed, "status": "verify_failed", "error": verify_out[:400]})
             except Exception as exc:
                 feedback = str(exc)
-                history.append({"attempt": attempt + 1, "node": node["id"], "model": model, "status": "error", "error": feedback[:300]})
+                unrecoverable = _is_unrecoverable_error(exc)
+                history.append({
+                    "attempt": attempt + 1,
+                    "node": node["id"],
+                    "model": model,
+                    "status": "error",
+                    "error": feedback[:300],
+                    "fail_fast": unrecoverable,
+                })
+                if unrecoverable and attempt + 1 >= len(candidates):
+                    break
             finally:
                 if node.get("agent_online"):
                     self.client.node_action(node["id"], "release")
@@ -338,7 +526,9 @@ class FleetExecutor:
         return {
             "status": "escalate_to_master",
             "task_id": task_id,
-            "reason": f"All {total_attempts} local retries failed. Master model should take over.",
+            "node": last_node_id,
+            "model": last_model,
+            "reason": f"All {len(history) or total_attempts} local attempts failed. Master model should take over.",
             "last_error": feedback[:800],
             "attempts": history,
         }

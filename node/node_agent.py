@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import ctypes
+import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -683,6 +684,8 @@ def make_handler(ctrl: NodeController):
 
         def _is_loopback(self) -> bool:
             ip = self.client_address[0] if self.client_address else ""
+            if ip.startswith("::ffff:"):
+                ip = ip.split("::ffff:", 1)[1]
             return ip in ("127.0.0.1", "::1")
 
         def _authorized(self) -> bool:
@@ -691,7 +694,7 @@ def make_handler(ctrl: NodeController):
             if self._is_loopback():
                 return True
             auth = self.headers.get("Authorization", "")
-            return auth == f"Bearer {ctrl.token}"
+            return hmac.compare_digest(auth, f"Bearer {ctrl.token}")
 
         def _send_json(self, code: int, payload: dict[str, Any]) -> None:
             body = json.dumps(payload).encode("utf-8")

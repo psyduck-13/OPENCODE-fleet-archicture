@@ -60,14 +60,11 @@ class FleetControlIndicator extends PanelMenu.Button {
         box.add_child(this._label);
         this.add_child(box);
 
-        this._addHeader('ORCHESTRATOR');
-        this._addItem('  Graph View (On Top)', 'toggle_orch_graph', true);
-        this._addItem('  Inspection & Setup', 'toggle_orch_inspect', true);
-        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
-
-        this._addHeader('WORKER NODE');
-        this._addItem('  Graph View (On Top)', 'toggle_node_graph', true);
-        this._addItem('  Inspection & Setup', 'toggle_node_inspect', true);
+        this._addItem('1. Open Config', 'open_config', true);
+        this._addItem('2. Plan', 'open_plan', true);
+        this._addItem('3. Assignment', 'open_assignment', true);
+        this._addItem('4. Graph View', 'open_graph', true);
+        this._addItem('5. Status', 'open_status', true);
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
 
         this._addItem('Refresh All', 'refresh_all', false);

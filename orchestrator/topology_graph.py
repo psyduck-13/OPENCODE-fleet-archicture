@@ -29,12 +29,13 @@ def _bezier(p0: C.QPointF, p1: C.QPointF, p2: C.QPointF, p3: C.QPointF, t: float
 
 
 MASTER_META = (
-    ("deepseek", "DeepSeek DGX", "#38BDF8"),
-    ("nemotron", "Nemotron", "#91CF42"),
+    ("antigravity", "Antigravity", "#22D3EE"),
     ("openai", "OpenAI GPT", "#A78BFA"),
+    ("nemotron", "Nemotron", "#91CF42"),
 )
 
 NODE_COLORS = {
+    "deepseek": "#38BDF8",
     "asus-tuf": "#22C55E",
     "lenovo-i9": "#38BDF8",
     "lenovo-i7": "#F59E0B",
@@ -252,7 +253,7 @@ class TopologyGraphWidget(W.QFrame):
         hf.setPointSize(9)
         hf.setBold(True)
         p.setFont(hf)
-        p.drawText(C.QRectF(8, 6, w - 16, 15), C.Qt.AlignCenter, "FLEET TOPOLOGY")
+        p.drawText(C.QRectF(8, 6, w - 16, 15), C.Qt.AlignCenter, "ONLINE  ↔  OPENCODE  ↔  LOCAL ZEROTIER")
 
         # Horizontal 3-column layout: Masters (LEFT) -> OpenCode (CENTER) -> Involved Online Nodes (RIGHT)
         header_bottom = 26.0
@@ -284,8 +285,19 @@ class TopologyGraphWidget(W.QFrame):
         # OpenCode hub in CENTER
         hub_rect = C.QRectF(hub_x, cy - hub_h / 2.0, hub_w, hub_h)
 
-        # Online involved node boxes vertically centered on RIGHT
-        nodes = self._nodes
+        # Online involved node boxes + DeepSeek DGX (locally hosted on ZeroTier) vertically centered on RIGHT
+        nodes = list(self._nodes)
+        ds_live = self._masters_live.get("deepseek") or {}
+        nodes.insert(0, {
+            "id": "deepseek",
+            "name": "DeepSeek DGX",
+            "online": True,
+            "enabled_by_user": True,
+            "ollama_status": "active",
+            "loaded_models": ["V4.1-Flash"] if ds_live.get("active") else [],
+            "current_user": "opencode" if (self._active_master == "deepseek" or ds_live.get("active")) else "",
+            "is_local_dgx": True,
+        })
         node_rects: list[tuple[dict[str, Any], C.QRectF]] = []
         if nodes:
             n_count = len(nodes)
@@ -430,5 +442,5 @@ class TopologyGraphWidget(W.QFrame):
         lf.setBold(False)
         p.setFont(lf)
         p.setPen(G.QColor("#64748B"))
-        p.drawText(C.QRectF(6, h - 16, w - 12, 13), C.Qt.AlignCenter, "Masters  ·  OpenCode  ·  Online Involved Nodes")
+        p.drawText(C.QRectF(6, h - 16, w - 12, 13), C.Qt.AlignCenter, "Online Endpoints  ·  OpenCode  ·  Local ZeroTier Nodes")
         p.end()

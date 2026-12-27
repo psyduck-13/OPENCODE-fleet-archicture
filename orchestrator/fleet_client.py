@@ -94,7 +94,7 @@ def opencode_live_usage(provider_id: str, window_hours: int = 24) -> dict[str, A
 
 def opencode_active_context() -> dict[str, str]:
     """Read OpenCode's most recent active agent/mode and provider from opencode.db & model.json."""
-    out = {"agent": "", "mode": "", "provider": ""}
+    out = {"agent": "", "mode": "", "provider": "", "model": ""}
     db_path = Path.home() / ".local" / "share" / "opencode" / "opencode.db"
     if db_path.is_file():
         try:
@@ -116,8 +116,11 @@ def opencode_active_context() -> dict[str, str]:
                     elif "analy" in agent:
                         out["mode"] = "analyze"
                 pid = str((d.get("model") or {}).get("providerID") or "").lower()
+                mid = str((d.get("model") or {}).get("modelID") or "")
                 if pid:
                     out["provider"] = pid
+                if mid:
+                    out["model"] = mid
         except Exception:
             pass
     if not out["provider"]:
@@ -127,6 +130,7 @@ def opencode_active_context() -> dict[str, str]:
                 recent = (json.loads(mpath.read_text(encoding="utf-8")).get("recent") or [])
                 if recent and isinstance(recent[0], dict):
                     out["provider"] = str(recent[0].get("providerID") or "").lower()
+                    out["model"] = str(recent[0].get("modelID") or "")
             except Exception:
                 pass
     return out
@@ -145,9 +149,11 @@ def sync_master_to_opencode(master_id: str, masters_config_path: Path | None = N
     try:
         cfg = json.loads(oc_path.read_text(encoding="utf-8"))
         cfg["model"] = model_ref
-        for agent_name in ("fleet-plan", "fleet-execute", "fleet-analyze"):
+        # Do NOT hardcode per-agent `model` overrides so whichever model the user
+        # has selected/flashed in OpenCode always answers for fleet-plan.
+        for agent_name in ("fleet-plan", "fleet-assign", "fleet-execute", "fleet-analyze"):
             if isinstance(cfg.get("agents", {}).get(agent_name), dict):
-                cfg["agents"][agent_name]["model"] = model_ref
+                cfg["agents"][agent_name].pop("model", None)
         tmp = oc_path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
         tmp.replace(oc_path)
@@ -163,6 +169,74 @@ def sync_master_to_opencode(master_id: str, masters_config_path: Path | None = N
             except Exception:
                 pass
     return True, f"Synced OpenCode model -> {model_ref}"
+
+
+def sync_agent_to_opencode(agent_name: str, oc_path: Path | None = None) -> tuple[bool, str]:
+    """Update default_agent in ~/.config/opencode/opencode.json so new/reloaded sessions start in that mode."""
+    target = Path(oc_path) if oc_path is not None else (Path.home() / ".config" / "opencode" / "opencode.json")
+    if agent_name not in ("fleet-plan", "fleet-assign", "fleet-execute", "fleet-analyze"):
+        return False, f"Unknown agent: {agent_name}"
+    if not target.is_file():
+        return False, "opencode.json not found"
+    try:
+        cfg = json.loads(target.read_text(encoding="utf-8"))
+        cfg["default_agent"] = agent_name
+        tmp = target.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(target)
+    except Exception as exc:
+        return False, str(exc)
+    return True, f"Default agent -> {agent_name}"
+
+
+def sync_enabled_endpoints_to_opencode(
+    enabled_online: dict[str, bool],
+    oc_path: Path | None = None,
+    masters_config_path: Path | None = None,
+) -> tuple[bool, str]:
+    """Keep OpenCode's provider list aligned with enabled endpoints (preserving backups)."""
+    target = Path(oc_path) if oc_path is not None else (Path.home() / ".config" / "opencode" / "opencode.json")
+    if not target.is_file():
+        return False, "opencode.json not found"
+    masters_cfg = load_masters_config(masters_config_path).get("masters", {})
+    backup_path = DEFAULT_STATE_DIR / "disabled_providers_backup.json"
+    backup = load_json_safe(backup_path, {})
+    try:
+        cfg = json.loads(target.read_text(encoding="utf-8"))
+        providers = cfg.setdefault("providers", {})
+        for eid in ("deepseek", "nemotron", "openai"):
+            info = masters_cfg.get(eid) or {}
+            pid = str(info.get("provider") or "").strip()
+            if not pid:
+                continue
+            if enabled_online.get(eid, True):
+                if pid not in providers and pid in backup:
+                    providers[pid] = backup.pop(pid)
+            else:
+                if pid in providers:
+                    backup[pid] = providers.pop(pid)
+        # Write backup safely
+        backup_path.parent.mkdir(parents=True, exist_ok=True)
+        backup_path.write_text(json.dumps(backup, indent=2) + "\n", encoding="utf-8")
+        # If current default model's provider was disabled, switch to an enabled one
+        cur_model = str(cfg.get("model") or "")
+        cur_pid = cur_model.split("/", 1)[0] if "/" in cur_model else ""
+        if cur_pid and cur_pid in backup:
+            for eid in ("deepseek", "nemotron", "openai"):
+                if enabled_online.get(eid, True):
+                    info = masters_cfg.get(eid) or {}
+                    if info.get("provider") and info.get("model"):
+                        cfg["model"] = f"{info['provider']}/{info['model']}"
+                        break
+        tmp = target.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(target)
+    except Exception as exc:
+        return False, str(exc)
+    any_online = any(enabled_online.get(k, True) for k in ("nemotron", "openai", "antigravity"))
+    if not any_online:
+        return True, "No online models enabled — open Configure to enable at least one."
+    return True, "Synced enabled endpoints to OpenCode"
 
 
 def codex_limits() -> dict[str, Any]:

@@ -19,9 +19,11 @@ DEFAULT_STATE_DIR = Path.home() / ".config" / "fleet-v2"
 STATE_FILE_NAME = "fleet_state.json"
 TOKEN_FILE_NAME = "node.token"
 VALID_MASTERS = ("deepseek", "nemotron", "openai")
-VALID_MODES = ("plan", "execute", "analyze", "auto-plan", "auto-execute", "auto-verify")
+VALID_MODES = ("plan", "assign", "execute", "analyze", "auto-plan", "auto-execute", "auto-verify")
 VALID_DOMAINS = ("coding", "cad", "blender", "pcb")
 DEFAULT_DOMAINS = {"coding": True, "cad": False, "blender": False, "pcb": False}
+VALID_ONLINE_ENDPOINTS = ("deepseek", "nemotron", "openai", "antigravity")
+DEFAULT_ONLINE_ENDPOINTS = {"deepseek": True, "nemotron": True, "openai": True, "antigravity": True}
 
 _LOCK = threading.RLock()
 
@@ -115,8 +117,11 @@ class FleetStateStore:
             "active_mode": "plan",
             "enabled_nodes": enabled,
             "enabled_domains": dict(DEFAULT_DOMAINS),
+            "enabled_online_endpoints": dict(DEFAULT_ONLINE_ENDPOINTS),
             "selected_models": {},
             "active_plan_path": "",
+            "tracked_plans": [],
+            "next_mode_hint": "",
             "updated_at": time.time(),
         }
 
@@ -136,10 +141,18 @@ class FleetStateStore:
                 for k, v in saved["enabled_domains"].items():
                     if k in VALID_DOMAINS:
                         base["enabled_domains"][k] = bool(v)
+            if isinstance(saved.get("enabled_online_endpoints"), dict):
+                for k, v in saved["enabled_online_endpoints"].items():
+                    if k in VALID_ONLINE_ENDPOINTS:
+                        base["enabled_online_endpoints"][k] = bool(v)
             if isinstance(saved.get("selected_models"), dict):
                 base["selected_models"].update({k: str(v) for k, v in saved["selected_models"].items() if v})
             if isinstance(saved.get("active_plan_path"), str):
                 base["active_plan_path"] = saved["active_plan_path"]
+            if isinstance(saved.get("tracked_plans"), list):
+                base["tracked_plans"] = [str(p) for p in saved["tracked_plans"] if p]
+            if isinstance(saved.get("next_mode_hint"), str):
+                base["next_mode_hint"] = saved["next_mode_hint"]
             base["updated_at"] = saved.get("updated_at", base["updated_at"])
             return base
 
@@ -162,10 +175,24 @@ class FleetStateStore:
                 for k, v in changes["enabled_domains"].items():
                     if k in VALID_DOMAINS:
                         data["enabled_domains"][k] = bool(v)
+            if "enabled_online_endpoints" in changes and isinstance(changes["enabled_online_endpoints"], dict):
+                for k, v in changes["enabled_online_endpoints"].items():
+                    if k in VALID_ONLINE_ENDPOINTS:
+                        data["enabled_online_endpoints"][k] = bool(v)
             if "selected_models" in changes and isinstance(changes["selected_models"], dict):
                 data["selected_models"].update({k: str(v) for k, v in changes["selected_models"].items()})
             if "active_plan_path" in changes:
-                data["active_plan_path"] = str(changes["active_plan_path"] or "")
+                ap = str(changes["active_plan_path"] or "")
+                data["active_plan_path"] = ap
+                if ap:
+                    tp = list(data.get("tracked_plans") or [])
+                    if ap not in tp:
+                        tp.insert(0, ap)
+                    data["tracked_plans"] = tp[:12]
+            if "tracked_plans" in changes and isinstance(changes["tracked_plans"], list):
+                data["tracked_plans"] = [str(p) for p in changes["tracked_plans"] if p][:12]
+            if "next_mode_hint" in changes:
+                data["next_mode_hint"] = str(changes["next_mode_hint"] or "").lower()
             data["updated_at"] = time.time()
             atomic_write_json(self.state_path, data)
             return data
@@ -187,3 +214,9 @@ class FleetStateStore:
 
     def set_node_model(self, node_id: str, model: str) -> dict[str, Any]:
         return self.update(selected_models={node_id: model})
+
+    def set_online_endpoint_enabled(self, endpoint_id: str, enabled: bool) -> dict[str, Any]:
+        key = str(endpoint_id).lower()
+        if key not in VALID_ONLINE_ENDPOINTS:
+            raise ValueError(f"Invalid online endpoint '{key}'.")
+        return self.update(enabled_online_endpoints={key: bool(enabled)})

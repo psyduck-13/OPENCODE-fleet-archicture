@@ -79,9 +79,9 @@ out_path = Path(sys.argv[2])
 masters = json.loads((repo / "config/masters.json").read_text(encoding="utf-8")).get("masters", {})
 prompts = {
     "plan": (repo / "opencode/prompts/plan.md").read_text(encoding="utf-8"),
+    "assign": (repo / "opencode/prompts/assign.md").read_text(encoding="utf-8"),
     "execute": (repo / "opencode/prompts/execute.md").read_text(encoding="utf-8"),
     "analyze": (repo / "opencode/prompts/analyze.md").read_text(encoding="utf-8"),
-    "fast": (repo / "opencode/prompts/fast.md").read_text(encoding="utf-8"),
 }
 
 cfg = {
@@ -90,10 +90,16 @@ cfg = {
     "model": f"{masters['deepseek']['provider']}/{masters['deepseek']['model']}",
     "agents": {
         "fleet-plan": {
-            "description": "Fleet v2 Planning Mode — analyses task, assigns nodes/models, builds checklist",
+            "description": "Fleet v2 Planning Mode — analyses task, assigns roles/skills, builds checklist",
             "mode": "primary",
             "system": prompts["plan"],
             "steps": 25,
+        },
+        "fleet-assign": {
+            "description": "Fleet v2 Assignment Mode — chooser popup for Tasks vs Checklist & endpoint designation",
+            "mode": "primary",
+            "system": prompts["assign"],
+            "steps": 15,
         },
         "fleet-execute": {
             "description": "Fleet v2 Execution Mode — dispatches plan tasks to Ollama nodes with verify-retry & escalation",
@@ -106,12 +112,6 @@ cfg = {
             "mode": "primary",
             "system": prompts["analyze"],
             "steps": 20,
-        },
-        "fleet-fast": {
-            "description": "Fleet v2 Fast-Loop Mode — automatically runs auto-plan, auto-execute, and auto-verify for small defined tasks",
-            "mode": "primary",
-            "system": prompts["fast"],
-            "steps": 60,
         },
     },
     "providers": {
@@ -207,4 +207,4 @@ echo "[5/5] Orchestrator setup complete!"
 echo "  • Only remaining manual step: run 'opencode auth login' for NVIDIA Nemotron and/or OpenAI API keys."
 echo "  • Launch Fleet-Control backend: fleet-ui --no-pill"
 echo "  • Top-bar button: ● Fleet-Control (log out/in once on Wayland if newly installed)"
-echo "  • Launch OpenCode: opencode  (press Tab to switch between fleet-plan / fleet-execute / fleet-analyze / fleet-fast)"
+echo "  • Launch OpenCode: opencode  (press Tab to switch between fleet-plan / fleet-execute / fleet-analyze)"
