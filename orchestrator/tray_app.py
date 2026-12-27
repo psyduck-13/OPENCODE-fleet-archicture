@@ -37,9 +37,23 @@ IPC_SOCK_PATH = Path.home() / ".cache" / "fleet-control.sock"
 
 
 def detect_installed_mode() -> str:
+    mode_file = Path.home() / ".config" / "fleet-v2" / "install_mode.txt"
+    if mode_file.is_file():
+        val = mode_file.read_text(encoding="utf-8").strip().lower()
+        if val in ("node", "orchestrator", "both"):
+            return val
     sd = Path.home() / ".config" / "systemd" / "user"
-    has_node = (sd / "fleet-node-agent.service").is_file() or (Path.home() / ".local/bin/node-setup").is_file()
-    has_orch = (sd / "fleet-orchestrator-widget.service").is_file() or (Path.home() / ".local/bin/fleet-ui").is_file()
+    lbin = Path.home() / ".local" / "bin"
+    has_node = (
+        (sd / "fleet-node-agent.service").is_file()
+        or (lbin / "node-setup").is_file()
+        or (lbin / "node-setup.cmd").is_file()
+    )
+    has_orch = (
+        (sd / "fleet-orchestrator-widget.service").is_file()
+        or (lbin / "fleet-ui").is_file()
+        or (lbin / "fleet-ui.cmd").is_file()
+    )
     if has_node and has_orch:
         return "both"
     if has_orch:

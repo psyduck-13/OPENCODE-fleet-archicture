@@ -52,6 +52,29 @@ opencode auth login
 opencode       # press Tab to switch between fleet-plan / fleet-execute / fleet-analyze
 ```
 
+## Windows Setup (PowerShell)
+
+Windows equivalents of all setup, pairing, model-sync, diagnostic, and uninstall scripts are included:
+
+```powershell
+# Interactive setup
+.\install.ps1
+
+# Direct flags
+.\install.ps1 -Orchestrator
+.\install.ps1 -Node -NodeId raja-win -NodeName RAJA -NodeIp 10.206.180.228
+.\install.ps1 -Both -NodeId raja-win -NodeName RAJA -NodeIp 10.206.180.228
+
+# Pair shared bearer token, sync Ollama models, or diagnose local node
+.\pair-key.ps1
+.\sync-ollama-models.ps1
+.\diagnose-node.ps1
+
+# Launch widgets (added to %USERPROFILE%\.local\bin)
+fleet-ui       # Orchestrator Widget
+node-setup     # Worker Node Widget
+```
+
 ## Tests
 
 ```bash
