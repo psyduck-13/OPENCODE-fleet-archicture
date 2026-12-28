@@ -29,6 +29,7 @@ if str(ROOT) not in sys.path:
 from mcp_server.antigravity_bridge import sdk_status as agy_sdk_status
 from mcp_server.planner import PlanStore, ROLE_LABELS
 from orchestrator.fleet_client import FleetClient, sync_agent_to_opencode
+from orchestrator.ui_theme import FramelessMixin, SHARED_STYLE, make_close_button
 
 MIME_ENDPOINT = "application/x-fleet-endpoint"
 
@@ -51,19 +52,7 @@ ENDPOINT_COLORS: dict[str, str] = {
     "ollama": "#34D399",
 }
 
-POPUP_STYLE = """
-QWidget { color: #E2E8F0; font-family: Ubuntu Sans, Sans-Serif; font-size: 11px; }
-QFrame#shell { background: #0E141B; border: 1.5px solid #334155; border-radius: 12px; }
-QFrame#section { background: #131C27; border: 1px solid #223042; border-radius: 8px; }
-QFrame#taskRow { background: #111923; border: 1px solid #223042; border-radius: 8px; }
-QLabel { background: transparent; border: 0; }
-QScrollArea { background: transparent; border: 0; }
-QPushButton { background: #1E293B; border: 1px solid #334155; color: #E2E8F0; border-radius: 6px; padding: 5px 12px; font-weight: 700; }
-QPushButton:hover { background: #2A3A4F; border-color: #60A5FA; }
-QPushButton#primary { background: #14532D; border: 1.5px solid #22C55E; color: #ECFDF5; }
-QPushButton#primary:hover { background: #166534; }
-QPushButton#primary:disabled { background: #161F2B; border-color: #243040; color: #475569; }
-"""
+POPUP_STYLE = SHARED_STYLE
 
 
 def collect_available_endpoints(client: FleetClient) -> list[dict[str, str]]:
@@ -260,7 +249,7 @@ class EndpointDropSlot(W.QFrame):
             self.clicked_empty.emit(self)
 
 
-class TaskAssignPopup(W.QWidget):
+class TaskAssignPopup(FramelessMixin, W.QWidget):
     """Standalone popup for user role/endpoint assignment before `fleet-execute`."""
 
     execution_ready = C.Signal(list)
@@ -284,12 +273,11 @@ class TaskAssignPopup(W.QWidget):
         self._rows: list[tuple[str, W.QCheckBox, EndpointDropSlot]] = []
 
         self.setWindowTitle("Fleet-Control — Assign Endpoints to Tasks")
-        self.setWindowFlags(C.Qt.Window | C.Qt.WindowStaysOnTopHint)
+        self.init_frameless(on_top=True)
         self.resize(760, 520)
-        self.setStyleSheet(POPUP_STYLE)
 
         outer = W.QVBoxLayout(self)
-        outer.setContentsMargins(8, 8, 8, 8)
+        outer.setContentsMargins(0, 0, 0, 0)
         shell = W.QFrame()
         shell.setObjectName("shell")
         outer.addWidget(shell)
@@ -306,19 +294,17 @@ class TaskAssignPopup(W.QWidget):
         title_box = W.QVBoxLayout()
         title_box.setSpacing(2)
         title = W.QLabel(f"Assign Agents — {plan.get('title', 'Fleet Plan')}")
-        title.setStyleSheet("font-size: 14px; font-weight: 700; color: #F8FAFC;")
+        title.setObjectName("title")
         sub = W.QLabel(
             f"{len(pending)} pending task(s) • Drag (or click) endpoints into slots. "
             "Check a subset to run first, or run all assigned."
         )
-        sub.setStyleSheet("font-size: 10px; color: #94A3B8;")
+        sub.setObjectName("subtitle")
         title_box.addWidget(title)
         title_box.addWidget(sub)
         hdr.addLayout(title_box, 1)
 
-        close_btn = W.QPushButton("Close")
-        close_btn.clicked.connect(self.close)
-        hdr.addWidget(close_btn)
+        hdr.addWidget(make_close_button(self), 0, C.Qt.AlignTop)
         lay.addLayout(hdr)
 
         # Endpoint Palette
@@ -328,7 +314,7 @@ class TaskAssignPopup(W.QWidget):
         pal_outer.setContentsMargins(10, 7, 10, 8)
         pal_outer.setSpacing(5)
         pal_lbl = W.QLabel("AVAILABLE ONLINE & ENABLED ENDPOINTS (drag into task slots below)")
-        pal_lbl.setStyleSheet("font-size: 9px; font-weight: 700; color: #94A3B8; letter-spacing: 0.5px;")
+        pal_lbl.setObjectName("section")
         pal_outer.addWidget(pal_lbl)
 
         chips_row = W.QHBoxLayout()

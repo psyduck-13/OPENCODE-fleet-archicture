@@ -183,6 +183,15 @@ def _run_agy_cli(agy_bin: str, prompt: str, system_instructions: str, timeout_s:
             model = ""
     if model and model.lower() not in ("default", "default (agy)"):
         cmd.extend(["--model", model])
+    effort = os.environ.get("FLEET_AGY_EFFORT", "").strip().lower()
+    if not effort:
+        try:
+            from orchestrator.state import FleetStateStore
+            effort = str((FleetStateStore().read().get("selected_efforts") or {}).get("antigravity") or "").strip().lower()
+        except Exception:
+            effort = ""
+    if effort in ("low", "medium", "high", "xhigh", "max"):
+        cmd.extend(["--effort", effort])
     proc = subprocess.run(
         cmd,
         stdin=subprocess.DEVNULL,

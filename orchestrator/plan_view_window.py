@@ -13,10 +13,11 @@ if str(ROOT) not in sys.path:
 
 from mcp_server.planner import ROLE_LABELS
 from orchestrator.state import FleetStateStore, load_json_safe
-from orchestrator.task_assign_popup import POPUP_STYLE, ROLE_COLORS
+from orchestrator.task_assign_popup import ROLE_COLORS
+from orchestrator.ui_theme import FramelessMixin, make_close_button
 
 
-class PlanViewWindow(W.QWidget):
+class PlanViewWindow(FramelessMixin, W.QWidget):
     """Displays tasks created in `fleet-plan` with short descriptions, role badges, and skills."""
 
     def __init__(self, store: FleetStateStore | None = None, plan_path: str | Path = "", parent=None):
@@ -25,12 +26,11 @@ class PlanViewWindow(W.QWidget):
         self._explicit_plan = str(plan_path or "")
 
         self.setWindowTitle("Fleet-Control — Active Plan")
-        self.setWindowFlags(C.Qt.Window | C.Qt.WindowStaysOnTopHint)
+        self.init_frameless(on_top=True)
         self.resize(740, 480)
-        self.setStyleSheet(POPUP_STYLE)
 
         outer = W.QVBoxLayout(self)
-        outer.setContentsMargins(8, 8, 8, 8)
+        outer.setContentsMargins(0, 0, 0, 0)
         shell = W.QFrame()
         shell.setObjectName("shell")
         outer.addWidget(shell)
@@ -43,18 +43,16 @@ class PlanViewWindow(W.QWidget):
         tbox = W.QVBoxLayout()
         tbox.setSpacing(2)
         self.title_lbl = W.QLabel("Active Plan")
-        self.title_lbl.setStyleSheet("font-size: 14px; font-weight: 700; color: #F8FAFC;")
+        self.title_lbl.setObjectName("title")
         self.sub_lbl = W.QLabel("")
-        self.sub_lbl.setStyleSheet("font-size: 10px; color: #94A3B8;")
+        self.sub_lbl.setObjectName("subtitle")
         tbox.addWidget(self.title_lbl)
         tbox.addWidget(self.sub_lbl)
         hdr.addLayout(tbox, 1)
         ref_btn = W.QPushButton("↻ Refresh")
         ref_btn.clicked.connect(self.refresh)
-        close_btn = W.QPushButton("Close")
-        close_btn.clicked.connect(self.close)
         hdr.addWidget(ref_btn)
-        hdr.addWidget(close_btn)
+        hdr.addWidget(make_close_button(self))
         lay.addLayout(hdr)
 
         scroll = W.QScrollArea()

@@ -295,19 +295,6 @@ class OrchInspectWindow(W.QWidget):
         self.online_warn_lbl.hide()
         root.addWidget(self.online_warn_lbl)
 
-        # Modular non-blocking loading bar (shows while independent probes finish)
-        self.loading_bar = W.QProgressBar()
-        self.loading_bar.setRange(0, 100)
-        self.loading_bar.setValue(0)
-        self.loading_bar.setTextVisible(True)
-        self.loading_bar.setFormat("Loading endpoints… %p%")
-        self.loading_bar.setFixedHeight(14)
-        self.loading_bar.setStyleSheet(
-            "QProgressBar { background: #131C27; border: 1px solid #223042; border-radius: 5px; font-size: 8.5px; color: #E2E8F0; text-align: center; }"
-            "QProgressBar::chunk { background: #38BDF8; border-radius: 4px; }"
-        )
-        self.loading_bar.hide()
-        root.addWidget(self.loading_bar)
         self._last_snap: dict[str, Any] = {}
         self._pending_parts: set[str] = set()
 
@@ -322,15 +309,12 @@ class OrchInspectWindow(W.QWidget):
         self._analysis_btns: list[W.QWidget] = []
         self._endpoint_toggles: dict[str, W.QPushButton] = {}
         for mid, label, accent in (
-            ("nemotron", "Nemotron", "#91CF42"),
+            ("nemotron", "NVIDIA", "#91CF42"),
             ("openai", "OpenAI", "#A78BFA"),
             ("antigravity", "Antigravity", "#22D3EE"),
         ):
             card = W.QFrame()
             card.setObjectName("card")
-            card.setCursor(C.Qt.PointingHandCursor)
-            if mid != "antigravity":
-                card.mousePressEvent = lambda _e, k=mid: self.on_select_master(k)
             cl = W.QHBoxLayout(card)
             cl.setContentsMargins(6, 4, 5, 4)
             cl.setSpacing(4)
@@ -366,6 +350,38 @@ class OrchInspectWindow(W.QWidget):
             info.addLayout(top_l)
             info.addWidget(sl)
             info.addWidget(en_btn)
+            if mid == "nemotron":
+                self.nvidia_model_combo = W.QComboBox()
+                self.nvidia_model_combo.setToolTip("Choose which NVIDIA NIM model to use in OpenCode & Fleet")
+                self.nvidia_model_combo.addItems([
+                    "nvidia/nemotron-3.5-lightning-30b-a3b",
+                    "nvidia/nemotron-3.5-super-vl-120b-a12b",
+                    "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+                    "nvidia/nemotron-3.5-bolt-e4b",
+                    "moonshotai/kimi-k3.1-pro",
+                    "qwen/qwen4-35b-a3b",
+                    "z-ai/glm-5.3-flash",
+                    "minimaxai/minimax-m3.1-flash",
+                ])
+                self.nvidia_model_combo.currentTextChanged.connect(self._on_nvidia_model_changed)
+                info.addWidget(self.nvidia_model_combo)
+            if mid == "openai":
+                self.openai_model_combo = W.QComboBox()
+                self.openai_model_combo.setToolTip("Choose which OpenAI model to use in OpenCode & Fleet")
+                self.openai_model_combo.addItems([
+                    "gpt-6.2-sol",
+                    "gpt-6.2-sol-fast",
+                    "gpt-6.3-astra",
+                    "gpt-6.3-astra-fast",
+                    "gpt-6.2-astra",
+                    "gpt-6.1-sol",
+                    "gpt-6.1-terra",
+                    "gpt-6-sol",
+                    "gpt-6-luna",
+                    "gpt-5.6-luna",
+                ])
+                self.openai_model_combo.currentTextChanged.connect(self._on_openai_model_changed)
+                info.addWidget(self.openai_model_combo)
             if mid == "antigravity":
                 self.agy_model_combo = W.QComboBox()
                 self.agy_model_combo.setToolTip("Choose which Antigravity model `agy -p` uses")
@@ -384,6 +400,14 @@ class OrchInspectWindow(W.QWidget):
                 self.agy_model_combo.currentTextChanged.connect(self._on_agy_model_changed)
                 info.addWidget(self.agy_model_combo)
             info.addLayout(btns)
+            eff_combo = W.QComboBox()
+            eff_combo.setToolTip(f"Reasoning effort for {label}")
+            eff_combo.addItems(["default", "low", "medium", "high", "xhigh", "max"])
+            eff_combo.currentTextChanged.connect(lambda txt, k=mid: self._on_effort_changed(k, txt))
+            if not hasattr(self, "_effort_combos"):
+                self._effort_combos: dict[str, W.QComboBox] = {}
+            self._effort_combos[mid] = eff_combo
+            info.addWidget(eff_combo)
             cl.addLayout(info, 1)
             ring = MasterRingGauge(accent, 42)
             cl.addWidget(ring)
@@ -398,8 +422,6 @@ class OrchInspectWindow(W.QWidget):
 
         ds_card = W.QFrame()
         ds_card.setObjectName("card")
-        ds_card.setCursor(C.Qt.PointingHandCursor)
-        ds_card.mousePressEvent = lambda _e: self.on_select_master("deepseek")
         ds_l = W.QHBoxLayout(ds_card)
         ds_l.setContentsMargins(6, 4, 5, 4)
         ds_l.setSpacing(6)
@@ -693,14 +715,6 @@ class OrchInspectWindow(W.QWidget):
         self._last_snap = snap
         if snap.get("state"):
             self.apply_snapshot(snap)
-        if not self._pending_parts:
-            self.loading_bar.hide()
-        else:
-            done = max(1, 4 - len(self._pending_parts))
-            pct = max(15, int(round(100.0 * done / 4.0)))
-            self.loading_bar.setValue(pct)
-            self.loading_bar.setFormat(f"Waiting: {', '.join(sorted(self._pending_parts))}… {pct}%")
-            self.loading_bar.show()
 
     def poll_async(self) -> None:
         if self._polling:
@@ -715,10 +729,6 @@ class OrchInspectWindow(W.QWidget):
         if need_agy_u:
             parts.add("agy_usage")
         self._pending_parts = set(parts)
-        if not self._last_snap:
-            self.loading_bar.setValue(10)
-            self.loading_bar.setFormat("Loading endpoints… 10%")
-            self.loading_bar.show()
 
         def _fetch_base() -> None:
             try:
@@ -801,8 +811,13 @@ class OrchInspectWindow(W.QWidget):
                     tbtn.blockSignals(False)
                 self._style_orch_toggle(tbtn, en)
             acc = accents[key]
-            sel = key == mid
-            card.setStyleSheet(f"QFrame#card {{ background: {'#16263A' if sel else '#131C27'}; border: 1.5px solid {acc if sel else ('#223042' if en else '#1E293B')}; border-radius: 8px; }}")
+            m_info = by_id.get(key) or {}
+            is_live_active = bool((m_info.get("live_usage") or {}).get("active"))
+            if key == "antigravity":
+                is_live_active = bool((state.get("active_tasks") or {}).get("antigravity"))
+            border_col = acc if (is_live_active and en) else ("#223042" if en else "#1E293B")
+            bg_col = "#16263A" if (is_live_active and en) else "#131C27"
+            card.setStyleSheet(f"QFrame#card {{ background: {bg_col}; border: 1.5px solid {border_col}; border-radius: 8px; }}")
             if key == "antigravity":
                 is_ok = bool(agy.get("available"))
                 active_agy = str((state.get("active_tasks") or {}).get("antigravity") or "")
@@ -835,10 +850,35 @@ class OrchInspectWindow(W.QWidget):
             m = by_id.get(key) or {}
             live = m.get("live_usage") or {}
             rate = float(live.get("rate") or 0.0)
+            if key == "nemotron" and hasattr(self, "nvidia_model_combo"):
+                sel_nv = str((state.get("selected_models") or {}).get("nemotron") or "nvidia/nemotron-3.5-lightning-30b-a3b")
+                if self.nvidia_model_combo.currentText() != sel_nv:
+                    self.nvidia_model_combo.blockSignals(True)
+                    idx = self.nvidia_model_combo.findText(sel_nv)
+                    if idx >= 0:
+                        self.nvidia_model_combo.setCurrentIndex(idx)
+                    self.nvidia_model_combo.blockSignals(False)
+            if key == "openai" and hasattr(self, "openai_model_combo"):
+                sel_oa = str((state.get("selected_models") or {}).get("openai") or "gpt-6.2-sol")
+                if self.openai_model_combo.currentText() != sel_oa:
+                    self.openai_model_combo.blockSignals(True)
+                    idx = self.openai_model_combo.findText(sel_oa)
+                    if idx >= 0:
+                        self.openai_model_combo.setCurrentIndex(idx)
+                    self.openai_model_combo.blockSignals(False)
+            if hasattr(self, "_effort_combos") and key in self._effort_combos:
+                ec = self._effort_combos[key]
+                sel_ef = str((state.get("selected_efforts") or {}).get(key) or "default")
+                if ec.currentText() != sel_ef:
+                    ec.blockSignals(True)
+                    idx = ec.findText(sel_ef)
+                    if idx >= 0:
+                        ec.setCurrentIndex(idx)
+                    ec.blockSignals(False)
             if key == "openai" and "5h_avail" in cx:
                 avail = float(cx.get("5h_avail", 0))
                 sl.setText(f"Wk {cx.get('week_avail', '—')}%")
-                ring.set_data(avail, f"{avail:.0f}%", "5h", acc, active=sel and en)
+                ring.set_data(avail, f"{avail:.0f}%", "5h", acc, active=is_live_active and en)
             else:
                 sl.setText(f"{live.get('total_requests', 0)} req")
                 ring.set_data(min(100.0, rate / 2.0), f"{rate:.0f}" if rate else "—", "t/s" if rate else "", acc, active=bool(live.get("active")) and en)
@@ -966,6 +1006,64 @@ class OrchInspectWindow(W.QWidget):
         val = "" if text.startswith("default") else text.strip()
         self.client.store.set_node_model("antigravity", val)
         self._show_feedback(f"Antigravity model -> {val or 'agy default'}", ok=True)
+
+    def _on_nvidia_model_changed(self, text: str) -> None:
+        val = text.strip()
+        if not val:
+            return
+        self.client.store.set_node_model("nemotron", val)
+        # Keep config/masters.json & opencode.json in sync
+        try:
+            import json
+            mp = Path(__file__).resolve().parent.parent / "config" / "masters.json"
+            if mp.is_file():
+                mcfg = json.loads(mp.read_text(encoding="utf-8"))
+                if isinstance(mcfg.get("masters", {}).get("nemotron"), dict):
+                    mcfg["masters"]["nemotron"]["model"] = val
+                    mp.write_text(json.dumps(mcfg, indent=2) + "\n", encoding="utf-8")
+            oc = Path.home() / ".config" / "opencode" / "opencode.json"
+            if oc.is_file():
+                ocfg = json.loads(oc.read_text(encoding="utf-8"))
+                if str(ocfg.get("model") or "").startswith("nvidia/"):
+                    ocfg["model"] = f"nvidia/{val}"
+                    tmp = oc.with_suffix(".json.tmp")
+                    tmp.write_text(json.dumps(ocfg, indent=2) + "\n", encoding="utf-8")
+                    tmp.replace(oc)
+        except Exception as exc:
+            self._show_feedback(f"NVIDIA sync error: {exc}", ok=False)
+            return
+        self._show_feedback(f"NVIDIA model -> {val}", ok=True)
+
+    def _on_openai_model_changed(self, text: str) -> None:
+        val = text.strip()
+        if not val:
+            return
+        self.client.store.set_node_model("openai", val)
+        try:
+            import json
+            mp = Path(__file__).resolve().parent.parent / "config" / "masters.json"
+            if mp.is_file():
+                mcfg = json.loads(mp.read_text(encoding="utf-8"))
+                if isinstance(mcfg.get("masters", {}).get("openai"), dict):
+                    mcfg["masters"]["openai"]["model"] = val
+                    mp.write_text(json.dumps(mcfg, indent=2) + "\n", encoding="utf-8")
+            oc = Path.home() / ".config" / "opencode" / "opencode.json"
+            if oc.is_file():
+                ocfg = json.loads(oc.read_text(encoding="utf-8"))
+                if str(ocfg.get("model") or "").startswith("openai/"):
+                    ocfg["model"] = f"openai/{val}"
+                    tmp = oc.with_suffix(".json.tmp")
+                    tmp.write_text(json.dumps(ocfg, indent=2) + "\n", encoding="utf-8")
+                    tmp.replace(oc)
+        except Exception as exc:
+            self._show_feedback(f"OpenAI sync error: {exc}", ok=False)
+            return
+        self._show_feedback(f"OpenAI model -> {val}", ok=True)
+
+    def _on_effort_changed(self, endpoint_id: str, text: str) -> None:
+        val = "" if text.strip().lower() == "default" else text.strip().lower()
+        self.client.store.set_endpoint_effort(endpoint_id, val)
+        self._show_feedback(f"{endpoint_id} effort -> {val or 'default'}", ok=True)
 
     def on_probe_antigravity(self) -> None:
         self._master_probe_visual.emit("antigravity", "probing", "Probing…")

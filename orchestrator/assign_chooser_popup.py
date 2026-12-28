@@ -19,10 +19,10 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from mcp_server.planner import PlanStore
-from orchestrator.task_assign_popup import POPUP_STYLE
+from orchestrator.ui_theme import FramelessMixin, make_close_button
 
 
-class AssignChooserPopup(W.QWidget):
+class AssignChooserPopup(FramelessMixin, W.QWidget):
     """Lets the user choose between assigning Tasks or Checklist checks."""
 
     chose_tasks = C.Signal()
@@ -39,37 +39,43 @@ class AssignChooserPopup(W.QWidget):
         failed_c = [c for c in checks if str(c.get("status") or "").lower() == "failed"]
 
         self.setWindowTitle("Fleet-Control — Assignment Mode")
-        self.setWindowFlags(C.Qt.Window | C.Qt.WindowStaysOnTopHint)
-        self.setFixedSize(460, 215)
-        self.setStyleSheet(POPUP_STYLE)
+        self.init_frameless(on_top=True)
+        self.setFixedSize(460, 200)
 
         outer = W.QVBoxLayout(self)
-        outer.setContentsMargins(8, 8, 8, 8)
+        outer.setContentsMargins(0, 0, 0, 0)
         shell = W.QFrame()
         shell.setObjectName("shell")
         outer.addWidget(shell)
 
         lay = W.QVBoxLayout(shell)
-        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setContentsMargins(16, 12, 16, 14)
         lay.setSpacing(10)
 
+        hdr = W.QHBoxLayout()
+        tbox = W.QVBoxLayout()
+        tbox.setSpacing(2)
         title = W.QLabel(f"Assign Next Batch — {plan.get('title', 'Fleet Plan')}")
-        title.setStyleSheet("font-size: 13px; font-weight: 700; color: #F8FAFC;")
+        title.setObjectName("title")
         sub = W.QLabel(
             f"{len(pending_t)} pending task(s)  •  {len(open_c)} unverified check(s)"
             + (f"  •  {len(failed_c)} failed" if failed_c else "")
         )
-        sub.setStyleSheet(f"font-size: 10px; color: {'#FCA5A5' if failed_c else '#94A3B8'};")
+        sub.setStyleSheet(f"font-size: 9.5px; color: {'#FCA5A5' if failed_c else '#94A3B8'};")
+        tbox.addWidget(title)
+        tbox.addWidget(sub)
+        hdr.addLayout(tbox, 1)
+        hdr.addWidget(make_close_button(self), 0, C.Qt.AlignTop)
+        lay.addLayout(hdr)
+
         hint = W.QLabel("Choose what to assign right now (you can run partial batches in any order):")
         hint.setStyleSheet("font-size: 10px; color: #CBD5E1;")
-        lay.addWidget(title)
-        lay.addWidget(sub)
         lay.addWidget(hint)
 
         btns = W.QHBoxLayout()
         btns.setSpacing(10)
 
-        t_btn = W.QPushButton(f"Tasks ({len(pending_t)})\nAssign & Execute")
+        t_btn = W.QPushButton(f"Tasks ({len(pending_t)})\nAssign && Execute")
         t_btn.setMinimumHeight(54)
         t_btn.setStyleSheet(
             "QPushButton { background: #1E3A5F; border: 1.5px solid #38BDF8; color: #E0F2FE; border-radius: 8px; font-size: 11px; font-weight: 700; }"
@@ -77,7 +83,7 @@ class AssignChooserPopup(W.QWidget):
         )
         t_btn.clicked.connect(self._pick_tasks)
 
-        c_btn = W.QPushButton(f"Checklist ({len(open_c)})\nAssign & Verify")
+        c_btn = W.QPushButton(f"Checklist ({len(open_c)})\nAssign && Verify")
         c_btn.setMinimumHeight(54)
         c_btn.setStyleSheet(
             "QPushButton { background: #3B0764; border: 1.5px solid #A78BFA; color: #F3E8FF; border-radius: 8px; font-size: 11px; font-weight: 700; }"
@@ -88,13 +94,7 @@ class AssignChooserPopup(W.QWidget):
         btns.addWidget(t_btn, 1)
         btns.addWidget(c_btn, 1)
         lay.addLayout(btns)
-
-        ftr = W.QHBoxLayout()
-        ftr.addStretch(1)
-        close_btn = W.QPushButton("Close")
-        close_btn.clicked.connect(self.close)
-        ftr.addWidget(close_btn)
-        lay.addLayout(ftr)
+        lay.addStretch(1)
 
     def _pick_tasks(self) -> None:
         self.chose_tasks.emit()
@@ -105,30 +105,32 @@ class AssignChooserPopup(W.QWidget):
         self.close()
 
 
-class ModeSwitchPopup(W.QWidget):
+class ModeSwitchPopup(FramelessMixin, W.QWidget):
     """Compact modal reminding the user to Tab into the next OpenCode mode."""
 
     def __init__(self, target_mode: str, trigger_text: str, summary: str = "", parent=None):
         super().__init__(parent)
         self._trigger = trigger_text
         self.setWindowTitle(f"Switch Mode → {target_mode}")
-        self.setWindowFlags(C.Qt.Window | C.Qt.WindowStaysOnTopHint)
-        self.setFixedSize(420, 175)
-        self.setStyleSheet(POPUP_STYLE)
+        self.init_frameless(on_top=True)
+        self.setFixedSize(420, 170)
 
         outer = W.QVBoxLayout(self)
-        outer.setContentsMargins(8, 8, 8, 8)
+        outer.setContentsMargins(0, 0, 0, 0)
         shell = W.QFrame()
         shell.setObjectName("shell")
         outer.addWidget(shell)
 
         lay = W.QVBoxLayout(shell)
-        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setContentsMargins(16, 12, 16, 14)
         lay.setSpacing(8)
 
+        hdr = W.QHBoxLayout()
         title = W.QLabel(f"Switch OpenCode Mode → {target_mode}")
-        title.setStyleSheet("font-size: 13px; font-weight: 700; color: #F8FAFC;")
-        lay.addWidget(title)
+        title.setObjectName("title")
+        hdr.addWidget(title, 1)
+        hdr.addWidget(make_close_button(self))
+        lay.addLayout(hdr)
 
         if summary:
             sl = W.QLabel(summary)

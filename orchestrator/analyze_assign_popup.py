@@ -31,9 +31,9 @@ from orchestrator.fleet_client import FleetClient, sync_agent_to_opencode
 from orchestrator.task_assign_popup import (
     DraggableEndpointChip,
     EndpointDropSlot,
-    POPUP_STYLE,
     collect_available_endpoints,
 )
+from orchestrator.ui_theme import FramelessMixin, make_close_button
 
 STATUS_BADGE_COLORS = {
     "pending": ("#1E293B", "#CBD5E1"),
@@ -43,7 +43,7 @@ STATUS_BADGE_COLORS = {
 }
 
 
-class AnalyzeAssignPopup(W.QWidget):
+class AnalyzeAssignPopup(FramelessMixin, W.QWidget):
     """Standalone popup for assigning endpoints to checks & handling failed-check recovery."""
 
     action_dispatched = C.Signal(str, list)
@@ -67,12 +67,11 @@ class AnalyzeAssignPopup(W.QWidget):
         self._rows: list[tuple[dict[str, Any], W.QCheckBox, W.QComboBox, EndpointDropSlot]] = []
 
         self.setWindowTitle("Fleet-Control — Assign Checks & Recovery Endpoints")
-        self.setWindowFlags(C.Qt.Window | C.Qt.WindowStaysOnTopHint)
+        self.init_frameless(on_top=True)
         self.resize(800, 520)
-        self.setStyleSheet(POPUP_STYLE)
 
         outer = W.QVBoxLayout(self)
-        outer.setContentsMargins(8, 8, 8, 8)
+        outer.setContentsMargins(0, 0, 0, 0)
         shell = W.QFrame()
         shell.setObjectName("shell")
         outer.addWidget(shell)
@@ -94,17 +93,17 @@ class AnalyzeAssignPopup(W.QWidget):
             else f"Assign Analysis Checks — {plan.get('title', 'Fleet Plan')}"
         )
         title = W.QLabel(title_txt)
-        title.setStyleSheet(f"font-size: 14px; font-weight: 700; color: {'#FCA5A5' if failed_count else '#F8FAFC'};")
+        title.setObjectName("title")
+        if failed_count:
+            title.setStyleSheet("font-size: 13px; font-weight: 700; color: #FCA5A5;")
         sub = W.QLabel(
             "Drag (or click) endpoints into each check slot. For failed checks, pick Recheck, Fix Mistake, or Redo Task."
         )
-        sub.setStyleSheet("font-size: 10px; color: #94A3B8;")
+        sub.setObjectName("subtitle")
         tbox.addWidget(title)
         tbox.addWidget(sub)
         hdr.addLayout(tbox, 1)
-        close_btn = W.QPushButton("Close")
-        close_btn.clicked.connect(self.close)
-        hdr.addWidget(close_btn)
+        hdr.addWidget(make_close_button(self), 0, C.Qt.AlignTop)
         lay.addLayout(hdr)
 
         # Endpoint Palette
@@ -114,7 +113,7 @@ class AnalyzeAssignPopup(W.QWidget):
         pal_lay.setContentsMargins(10, 7, 10, 8)
         pal_lay.setSpacing(5)
         plbl = W.QLabel("AVAILABLE ONLINE & ENABLED ENDPOINTS (drag into check slots below)")
-        plbl.setStyleSheet("font-size: 9px; font-weight: 700; color: #94A3B8; letter-spacing: 0.5px;")
+        plbl.setObjectName("section")
         pal_lay.addWidget(plbl)
         crow = W.QHBoxLayout()
         crow.setSpacing(6)

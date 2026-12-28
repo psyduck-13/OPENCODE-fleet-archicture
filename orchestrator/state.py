@@ -119,6 +119,7 @@ class FleetStateStore:
             "enabled_domains": dict(DEFAULT_DOMAINS),
             "enabled_online_endpoints": dict(DEFAULT_ONLINE_ENDPOINTS),
             "selected_models": {},
+            "selected_efforts": {},
             "active_plan_path": "",
             "tracked_plans": [],
             "active_tasks": {},
@@ -148,6 +149,8 @@ class FleetStateStore:
                         base["enabled_online_endpoints"][k] = bool(v)
             if isinstance(saved.get("selected_models"), dict):
                 base["selected_models"].update({k: str(v) for k, v in saved["selected_models"].items() if v})
+            if isinstance(saved.get("selected_efforts"), dict):
+                base["selected_efforts"].update({k: str(v) for k, v in saved["selected_efforts"].items() if v})
             if isinstance(saved.get("active_plan_path"), str):
                 base["active_plan_path"] = saved["active_plan_path"]
             if isinstance(saved.get("tracked_plans"), list):
@@ -184,6 +187,8 @@ class FleetStateStore:
                         data["enabled_online_endpoints"][k] = bool(v)
             if "selected_models" in changes and isinstance(changes["selected_models"], dict):
                 data["selected_models"].update({k: str(v) for k, v in changes["selected_models"].items()})
+            if "selected_efforts" in changes and isinstance(changes["selected_efforts"], dict):
+                data["selected_efforts"].update({k: str(v) for k, v in changes["selected_efforts"].items()})
             if "active_plan_path" in changes:
                 ap = str(changes["active_plan_path"] or "")
                 data["active_plan_path"] = ap
@@ -225,6 +230,9 @@ class FleetStateStore:
 
     def set_node_model(self, node_id: str, model: str) -> dict[str, Any]:
         return self.update(selected_models={node_id: model})
+
+    def set_endpoint_effort(self, endpoint_id: str, effort: str) -> dict[str, Any]:
+        return self.update(selected_efforts={str(endpoint_id): str(effort)})
 
     def set_online_endpoint_enabled(self, endpoint_id: str, enabled: bool) -> dict[str, Any]:
         key = str(endpoint_id).lower()

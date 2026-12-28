@@ -31,7 +31,7 @@ def _bezier(p0: C.QPointF, p1: C.QPointF, p2: C.QPointF, p3: C.QPointF, t: float
 MASTER_META = (
     ("antigravity", "Antigravity", "#22D3EE"),
     ("openai", "OpenAI GPT", "#A78BFA"),
-    ("nemotron", "Nemotron", "#91CF42"),
+    ("nemotron", "NVIDIA", "#91CF42"),
 )
 
 NODE_COLORS = {
@@ -316,7 +316,7 @@ class TopologyGraphWidget(W.QFrame):
             live = self._masters_live.get(mid) or {}
             mp = self._active_probe(f"master:{mid}")
             is_probing = bool(mp and mp.get("state") == "probing")
-            is_active = (is_sel and bool(live.get("active"))) or (mid == "antigravity" and bool(live.get("active")))
+            is_active = bool(live.get("active"))
             is_streaming = is_active or is_probing
             link_col = "#39FF14" if (mp and mp.get("state") == "pass") else ("#F97316" if (mp and mp.get("state") == "fail") else MASTER_LINK_HEX)
             start = C.QPointF(rect.right(), rect.center().y())
@@ -327,7 +327,7 @@ class TopologyGraphWidget(W.QFrame):
             c2 = C.QPointF(mid_x, end.y())
             self._draw_bezier_link(
                 p, start, c1, c2, end, accent,
-                highlighted=is_sel or is_active or bool(mp), streaming=is_streaming,
+                highlighted=is_active or bool(mp), streaming=is_streaming,
                 link_hex=link_col,
             )
 
@@ -356,14 +356,14 @@ class TopologyGraphWidget(W.QFrame):
         for mid, label, accent, rect, is_sel in master_rects:
             live = self._masters_live.get(mid) or {}
             mp = self._active_probe(f"master:{mid}")
-            is_live_active = mid == "antigravity" and bool(live.get("active"))
+            is_live_active = bool(live.get("active"))
             if mp:
                 sub = str(mp.get("text") or mp.get("state") or "")
-            elif is_live_active:
+            elif mid == "antigravity" and is_live_active:
                 sub = f"RUN: {live.get('task') or 'task'}"
             else:
-                sub = f"{live['rate']:.0f} tok/s" if live.get("rate") else ("active" if is_sel else "standby")
-            self._draw_box(p, rect, label, sub, accent, highlighted=is_sel or is_live_active or bool(mp), is_master=True)
+                sub = f"{live['rate']:.0f} tok/s" if live.get("rate") else ("active" if is_live_active else "standby")
+            self._draw_box(p, rect, label, sub, accent, highlighted=is_live_active or bool(mp), is_master=True)
             if mp and mp.get("state") in ("pass", "fail") and m_blink_on:
                 bcol = G.QColor("#39FF14" if mp["state"] == "pass" else "#F97316")
                 fill = G.QColor(bcol)

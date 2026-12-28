@@ -23,19 +23,7 @@ if str(ROOT) not in sys.path:
 
 from mcp_server.status_report import format_check_tag, format_task_tag
 from orchestrator.state import FleetStateStore, load_json_safe
-
-STYLE = """
-QWidget { color: #E2E8F0; font-family: Ubuntu Sans, Sans-Serif; font-size: 11px; }
-QFrame#shell { background: #0E141B; border: 1.5px solid #334155; border-radius: 12px; }
-QLabel { background: transparent; border: 0; }
-QComboBox { background: #131C27; border: 1px solid #334155; border-radius: 6px; padding: 3px 8px; color: #F8FAFC; }
-QProgressBar { background: #131C27; border: 1px solid #223042; border-radius: 6px; text-align: center; color: #F8FAFC; font-weight: 700; font-size: 10px; min-height: 18px; }
-QProgressBar::chunk { background: #22C55E; border-radius: 5px; }
-QTableWidget { background: #111923; border: 1px solid #223042; border-radius: 8px; gridline-color: #1E293B; color: #E2E8F0; font-size: 10px; }
-QHeaderView::section { background: #162232; color: #94A3B8; border: 0; border-bottom: 1px solid #223042; padding: 5px 6px; font-weight: 700; font-size: 9.5px; }
-QPushButton { background: #1E293B; border: 1px solid #334155; color: #E2E8F0; border-radius: 6px; padding: 4px 10px; font-weight: 700; }
-QPushButton:hover { background: #2A3A4F; border-color: #60A5FA; }
-"""
+from orchestrator.ui_theme import FramelessMixin, make_close_button
 
 
 def _task_progress_value(status: str) -> int:
@@ -60,7 +48,7 @@ def _task_bar_color(status: str) -> str:
     return "#334155"
 
 
-class CurrentStatusWindow(W.QWidget):
+class CurrentStatusWindow(FramelessMixin, W.QWidget):
     """Live GUI view of project plans, tasks, retries, bugs, and verification evidence."""
 
     def __init__(self, store: FleetStateStore | None = None, plan_paths: list[str] | None = None, parent=None):
@@ -70,12 +58,11 @@ class CurrentStatusWindow(W.QWidget):
         self._current_path = ""
 
         self.setWindowTitle("Fleet-Control — Current Status & Task Report")
-        self.setWindowFlags(C.Qt.Window | C.Qt.WindowStaysOnTopHint)
+        self.init_frameless(on_top=True)
         self.resize(860, 560)
-        self.setStyleSheet(STYLE)
 
         outer = W.QVBoxLayout(self)
-        outer.setContentsMargins(8, 8, 8, 8)
+        outer.setContentsMargins(0, 0, 0, 0)
         shell = W.QFrame()
         shell.setObjectName("shell")
         outer.addWidget(shell)
@@ -86,7 +73,7 @@ class CurrentStatusWindow(W.QWidget):
 
         hdr = W.QHBoxLayout()
         title = W.QLabel("Current Status — Plan, Tasks & Analysis")
-        title.setStyleSheet("font-size: 14px; font-weight: 700; color: #F8FAFC;")
+        title.setObjectName("title")
         hdr.addWidget(title)
         hdr.addStretch(1)
         self.session_combo = W.QComboBox()
@@ -96,13 +83,11 @@ class CurrentStatusWindow(W.QWidget):
         ref_btn = W.QPushButton("↻ Refresh")
         ref_btn.clicked.connect(self.refresh)
         hdr.addWidget(ref_btn)
-        close_btn = W.QPushButton("Close")
-        close_btn.clicked.connect(self.close)
-        hdr.addWidget(close_btn)
+        hdr.addWidget(make_close_button(self))
         lay.addLayout(hdr)
 
         self.summary_lbl = W.QLabel("No active plan loaded.")
-        self.summary_lbl.setStyleSheet("color: #94A3B8; font-size: 10px;")
+        self.summary_lbl.setObjectName("subtitle")
         lay.addWidget(self.summary_lbl)
 
         self.overall_bar = W.QProgressBar()
@@ -112,7 +97,7 @@ class CurrentStatusWindow(W.QWidget):
         lay.addWidget(self.overall_bar)
 
         t_lbl = W.QLabel("TASKS & EXECUTION STATUS")
-        t_lbl.setStyleSheet("font-size: 9.5px; font-weight: 700; color: #94A3B8; letter-spacing: 0.5px;")
+        t_lbl.setObjectName("section")
         lay.addWidget(t_lbl)
 
         self.tasks_tbl = W.QTableWidget(0, 6)
@@ -131,7 +116,7 @@ class CurrentStatusWindow(W.QWidget):
         lay.addWidget(self.tasks_tbl, 3)
 
         c_lbl = W.QLabel("ANALYSIS & VALIDATION CHECKS")
-        c_lbl.setStyleSheet("font-size: 9.5px; font-weight: 700; color: #94A3B8; letter-spacing: 0.5px;")
+        c_lbl.setObjectName("section")
         lay.addWidget(c_lbl)
 
         self.checks_tbl = W.QTableWidget(0, 4)
