@@ -332,8 +332,29 @@ class FleetClient:
         self._fail_counts: dict[str, int] = {}
         self._last_good: dict[str, dict[str, Any]] = {}
         self._offline_after_fails = 3
-        self._discovered_nodes: dict[str, dict[str, Any]] = {}
+        self._discovered_path = DEFAULT_STATE_DIR / "discovered_nodes.json"
+        self._discovered_nodes: dict[str, dict[str, Any]] = self._load_discovered_nodes()
         self._last_discovery_at = 0.0
+        self._last_subnet_sweep_at = 0.0
+
+    def _load_discovered_nodes(self) -> dict[str, dict[str, Any]]:
+        raw = load_json_safe(self._discovered_path, {})
+        if not isinstance(raw, dict):
+            return {}
+        out: dict[str, dict[str, Any]] = {}
+        for ip, info in raw.items():
+            if isinstance(info, dict) and info.get("id") and ip:
+                out[str(ip)] = info
+        return out
+
+    def _save_discovered_nodes(self) -> None:
+        try:
+            self._discovered_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._discovered_path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(self._discovered_nodes, indent=2) + "\n", encoding="utf-8")
+            tmp.replace(self._discovered_path)
+        except Exception:
+            pass
 
     def _agent_base(self, node: dict[str, Any]) -> str:
         port = int(node.get("agent_port", 9100))
@@ -496,43 +517,73 @@ class FleetClient:
                 return cached
         return entry
 
-    def _discover_new_nodes(self, subnet: str, known_ips: set[str], agent_port: int = 9100, ollama_port: int = 11434) -> list[dict[str, Any]]:
-        """Auto-discover any other ZeroTier device running node_agent on :9100 (no sudo needed)."""
+    def _discover_new_nodes(
+        self,
+        subnet: str,
+        known_ips: set[str],
+        agent_port: int = 9100,
+        ollama_port: int = 11434,
+        force_sweep: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Auto-discover any ZeroTier device running node_agent on :9100 (ARP cache + full /24 sweep)."""
+        import ipaddress
+
         now = time.monotonic()
         with self._health_lock:
-            if (now - self._last_discovery_at) < 20.0:
+            arp_due = force_sweep or (now - self._last_discovery_at) >= 15.0
+            sweep_due = force_sweep or (now - self._last_subnet_sweep_at) >= 60.0
+            if not arp_due and not sweep_due:
                 return [n for ip, n in self._discovered_nodes.items() if ip not in known_ips]
-            self._last_discovery_at = now
+            if arp_due:
+                self._last_discovery_at = now
+            if sweep_due:
+                self._last_subnet_sweep_at = now
 
         prefix = ".".join(subnet.split("/")[0].split(".")[:3]) + "." if "." in subnet else ""
         if not prefix:
             return []
 
         cand_ips: list[str] = []
-        try:
-            cmd = ["arp", "-a"] if os.name == "nt" else ["ip", "-4", "neigh", "show"]
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1.5)
-            for line in (proc.stdout or "").splitlines():
-                if "FAILED" in line.upper():
-                    continue
-                for tok in line.replace("(", " ").replace(")", " ").split():
-                    if tok.startswith(prefix) and tok not in known_ips and tok not in cand_ips:
-                        cand_ips.append(tok)
-        except Exception:
-            return []
+        skip_ips = set(known_ips) | {"127.0.0.1", "0.0.0.0"}
+        # 1) Fast ARP / neighbor table check
+        if arp_due:
+            try:
+                cmd = ["arp", "-a"] if os.name == "nt" else ["ip", "-4", "neigh", "show"]
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1.5)
+                for line in (proc.stdout or "").splitlines():
+                    if "FAILED" in line.upper():
+                        continue
+                    for tok in line.replace("(", " ").replace(")", " ").split():
+                        if tok.startswith(prefix) and tok not in skip_ips and tok not in cand_ips:
+                            cand_ips.append(tok)
+            except Exception:
+                pass
+
+        # 2) Full ZeroTier subnet sweep so newly installed nodes appear even before any ARP entry exists
+        if sweep_due:
+            try:
+                net = ipaddress.ip_network(subnet, strict=False)
+                if net.num_addresses <= 512:
+                    for host in net.hosts():
+                        hs = str(host)
+                        if hs not in skip_ips and hs not in cand_ips:
+                            cand_ips.append(hs)
+            except Exception:
+                pass
 
         def _check_health(ip: str) -> dict[str, Any] | None:
             try:
-                with self._opener.open(f"http://{ip}:{agent_port}/health", timeout=0.55) as resp:
+                with self._opener.open(f"http://{ip}:{agent_port}/health", timeout=0.35) as resp:
                     if resp.status != 200:
                         return None
                     data = json.loads(resp.read().decode("utf-8", errors="replace"))
                     if not data.get("ok"):
                         return None
                     nid = str(data.get("node_id") or f"zt-{ip.split('.')[-1]}").strip()
+                    nname = str(data.get("node_name") or nid).strip()
                     return {
                         "id": nid,
-                        "name": ip,  # replaced immediately by live node_name from /v1/status
+                        "name": nname,
                         "ip": ip,
                         "agent_port": agent_port,
                         "ollama_port": ollama_port,
@@ -544,23 +595,30 @@ class FleetClient:
             except Exception:
                 return None
 
+        changed = False
         if cand_ips:
-            with ThreadPoolExecutor(max_workers=min(8, len(cand_ips))) as pool:
+            workers = min(48, len(cand_ips))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
                 for res in pool.map(_check_health, cand_ips):
                     if res:
                         with self._health_lock:
-                            self._discovered_nodes[res["ip"]] = res
+                            prev = self._discovered_nodes.get(res["ip"])
+                            if prev != res:
+                                self._discovered_nodes[res["ip"]] = res
+                                changed = True
+        if changed:
+            self._save_discovered_nodes()
         with self._health_lock:
             return [n for ip, n in self._discovered_nodes.items() if ip not in known_ips]
 
-    def get_all_nodes(self, timeout: float = 3.5) -> list[dict[str, Any]]:
+    def get_all_nodes(self, timeout: float = 3.5, force_discover: bool = False) -> list[dict[str, Any]]:
         cfg = load_fleet_config(self.fleet_config_path)
         nodes = list(cfg.get("nodes", []))
         known_ips = {str(n.get("ip", "")).strip() for n in nodes if n.get("ip")}
         subnet = str(cfg.get("zerotier_subnet") or "10.206.180.0/24")
         agent_port = int(cfg.get("node_agent_port", 9100))
         ollama_port = int(cfg.get("ollama_port", 11434))
-        for dnode in self._discover_new_nodes(subnet, known_ips, agent_port, ollama_port):
+        for dnode in self._discover_new_nodes(subnet, known_ips, agent_port, ollama_port, force_sweep=force_discover):
             nodes.append(dnode)
         enabled_map = self.store.read().get("enabled_nodes", {})
         if not nodes:
@@ -583,6 +641,10 @@ class FleetClient:
         for n in load_fleet_config(self.fleet_config_path).get("nodes", []):
             if n.get("id") == node_id or n.get("name") == node_id:
                 return n
+        with self._health_lock:
+            for n in self._discovered_nodes.values():
+                if n.get("id") == node_id or n.get("name") == node_id or n.get("ip") == node_id:
+                    return n
         return None
 
     def node_action(self, node_id: str, action: str, model: str | None = None, user: str = "orchestrator", task: str = "") -> dict[str, Any]:

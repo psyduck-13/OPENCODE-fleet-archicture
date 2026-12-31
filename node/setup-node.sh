@@ -6,7 +6,8 @@
 # Usage:
 #   ./node/setup-node.sh
 #   ./node/setup-node.sh --node-id lenovo-i9 --name Lenovo_P14-i9 --ip 10.206.180.49
-#   ./node/setup-node.sh --node-id lenovo-i7 --name Lenovo_P14-i7 --ip 10.206.180.162 --pull-models
+#   ./node/setup-node.sh --headless --node-id srv-gpu1 --name GPU-Server-1 --ip 10.206.180.77
+#   ./node/setup-node.sh --server --node-id srv-gpu1 --name GPU-Server-1 --pull-models
 # ==============================================================================
 set -euo pipefail
 
@@ -23,6 +24,7 @@ NODE_ID=""
 NODE_NAME=""
 NODE_IP=""
 PULL_MODELS=0
+HEADLESS=0
 MODELS=("qwen2.5-coder:14b" "qwen3:14b" "gpt-oss:20b" "gemma4:12b" "devstral-small-2:24b")
 
 while [[ $# -gt 0 ]]; do
@@ -31,17 +33,32 @@ while [[ $# -gt 0 ]]; do
     --name) NODE_NAME="$2"; shift 2 ;;
     --ip) NODE_IP="$2"; shift 2 ;;
     --pull-models) PULL_MODELS=1; shift ;;
+    --headless|--server) HEADLESS=1; shift ;;
     -h|--help)
-      sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *) echo "Unknown flag: $1" >&2; exit 1 ;;
   esac
 done
 
-[[ -n "$NODE_ID" ]] || read -rp "Node ID (e.g. lenovo-i9, lenovo-i7, asus-tuf): " NODE_ID
-[[ -n "$NODE_NAME" ]] || read -rp "Display Name (e.g. Lenovo_P14-i9): " NODE_NAME
-[[ -n "$NODE_IP" ]] || read -rp "ZeroTier IP to bind (e.g. 10.206.180.49 or 127.0.0.1): " NODE_IP
+detect_zt_ip() {
+  if command -v ip >/dev/null 2>&1; then
+    ip -4 -o addr show 2>/dev/null | awk '$2 ~ /^zt/ {split($4,a,"/"); print a[1]; exit}'
+  fi
+}
+
+[[ -n "$NODE_ID" ]] || read -rp "Node ID (e.g. lenovo-i9, srv-gpu1, asus-tuf): " NODE_ID
+[[ -n "$NODE_NAME" ]] || read -rp "Display Name (e.g. Lenovo_P14-i9, GPU-Server-1): " NODE_NAME
+if [[ -z "$NODE_IP" ]]; then
+  AUTO_IP="$(detect_zt_ip || true)"
+  if [[ -n "$AUTO_IP" ]]; then
+    echo "  Auto-detected ZeroTier IP: ${AUTO_IP}"
+    NODE_IP="$AUTO_IP"
+  else
+    read -rp "ZeroTier IP to bind (e.g. 10.206.180.49 or 0.0.0.0): " NODE_IP
+  fi
+fi
 
 echo "[1/6] Checking Ollama..."
 if ! command -v ollama >/dev/null 2>&1; then
@@ -97,29 +114,70 @@ if [[ ! -f "$TOKEN_FILE" ]]; then
   chmod 600 "$TOKEN_FILE"
 fi
 
-echo "[5/6] Setting up Python venv (PySide6) and systemd user services..."
-if [[ ! -d "$VENV_DIR" ]]; then
-  if command -v uv >/dev/null 2>&1; then
-    uv venv "$VENV_DIR"
-  else
-    python3 -m venv "$VENV_DIR"
-  fi
-fi
-if ! "${VENV_DIR}/bin/python" -c "import PySide6" >/dev/null 2>&1; then
-  if command -v uv >/dev/null 2>&1; then
-    uv pip install --python "${VENV_DIR}/bin/python" PySide6
-  elif [[ -x "${VENV_DIR}/bin/pip" ]]; then
-    "${VENV_DIR}/bin/pip" install -q --upgrade pip PySide6
-  else
-    "${VENV_DIR}/bin/python" -m ensurepip --upgrade
-    "${VENV_DIR}/bin/python" -m pip install -q --upgrade pip PySide6
-  fi
-else
-  echo "  PySide6 already installed in .venv-fleet."
+# Always install the zero-dependency `fleet-node` terminal CLI (works on both server & desktop)
+mkdir -p "${HOME}/.local/bin"
+chmod +x "${REPO_ROOT}/node/fleet_node_cli.py"
+cat <<EOF > "${HOME}/.local/bin/fleet-node"
+#!/usr/bin/env bash
+exec /usr/bin/python3 "${REPO_ROOT}/node/fleet_node_cli.py" "\$@"
+EOF
+chmod +x "${HOME}/.local/bin/fleet-node"
+if [[ -d /usr/local/bin ]] && command -v sudo >/dev/null 2>&1; then
+  sudo ln -sf "${HOME}/.local/bin/fleet-node" /usr/local/bin/fleet-node 2>/dev/null || true
 fi
 
-mkdir -p "$SYSTEMD_DIR" "${HOME}/.local/bin"
-cat <<EOF > "${SYSTEMD_DIR}/fleet-node-agent.service"
+if [[ "$HEADLESS" -eq 1 ]]; then
+  echo "[5/6] Headless Server mode — installing system-level fleet-node-agent.service (no UI / no PySide6)..."
+  # Remove any old user-level agent unit to avoid port conflicts
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl --user disable --now fleet-node-agent.service 2>/dev/null || true
+  fi
+  sudo tee /etc/systemd/system/fleet-node-agent.service >/dev/null <<EOF
+[Unit]
+Description=OpenCode Fleet v2 Headless Worker Node Agent (${NODE_NAME})
+After=network-online.target ollama.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=${USER_NAME}
+Environment="HOME=${HOME}"
+Environment="FLEET_NODE_PORT=${AGENT_PORT}"
+WorkingDirectory=${REPO_ROOT}
+ExecStart=/usr/bin/python3 ${REPO_ROOT}/node/node_agent.py --node-id ${NODE_ID} --node-name "${NODE_NAME}" --bind ${NODE_IP} --port ${AGENT_PORT}
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  sudo systemctl daemon-reload
+  sudo systemctl enable fleet-node-agent.service
+  sudo systemctl restart fleet-node-agent.service
+else
+  echo "[5/6] Setting up Python venv (PySide6) and systemd user services..."
+  if [[ ! -d "$VENV_DIR" ]]; then
+    if command -v uv >/dev/null 2>&1; then
+      uv venv "$VENV_DIR"
+    else
+      python3 -m venv "$VENV_DIR"
+    fi
+  fi
+  if ! "${VENV_DIR}/bin/python" -c "import PySide6" >/dev/null 2>&1; then
+    if command -v uv >/dev/null 2>&1; then
+      uv pip install --python "${VENV_DIR}/bin/python" PySide6
+    elif [[ -x "${VENV_DIR}/bin/pip" ]]; then
+      "${VENV_DIR}/bin/pip" install -q --upgrade pip PySide6
+    else
+      "${VENV_DIR}/bin/python" -m ensurepip --upgrade
+      "${VENV_DIR}/bin/python" -m pip install -q --upgrade pip PySide6
+    fi
+  else
+    echo "  PySide6 already installed in .venv-fleet."
+  fi
+
+  mkdir -p "$SYSTEMD_DIR"
+  cat <<EOF > "${SYSTEMD_DIR}/fleet-node-agent.service"
 [Unit]
 Description=OpenCode Fleet v2 Worker Node Agent (${NODE_NAME})
 After=network-online.target
@@ -135,7 +193,7 @@ RestartSec=3
 WantedBy=default.target
 EOF
 
-cat <<EOF > "${SYSTEMD_DIR}/fleet-node-widget.service"
+  cat <<EOF > "${SYSTEMD_DIR}/fleet-node-widget.service"
 [Unit]
 Description=OpenCode Fleet v2 Node Widget (${NODE_NAME})
 After=graphical-session.target fleet-node-agent.service
@@ -151,8 +209,8 @@ RestartSec=3
 WantedBy=default.target
 EOF
 
-rm -f "${HOME}/.local/bin/fleet-node-ui"
-cat <<EOF > "${HOME}/.local/bin/node-setup"
+  rm -f "${HOME}/.local/bin/fleet-node-ui"
+  cat <<EOF > "${HOME}/.local/bin/node-setup"
 #!/usr/bin/env bash
 set -euo pipefail
 LOG="\${HOME}/.cache/fleet-node-widget.log"
@@ -178,16 +236,17 @@ PID=\$!
 disown "\$PID" 2>/dev/null || true
 echo "node-setup launched in background (PID \$PID). Single unified tray icon active."
 EOF
-chmod +x "${HOME}/.local/bin/node-setup"
+  chmod +x "${HOME}/.local/bin/node-setup"
 
-systemctl --user daemon-reload
-systemctl --user enable fleet-node-agent.service
-systemctl --user restart fleet-node-agent.service
+  systemctl --user daemon-reload
+  systemctl --user enable fleet-node-agent.service
+  systemctl --user restart fleet-node-agent.service
 
-# Auto-install & enable the native GNOME top-bar `● Fleet-Control` extension when GNOME Shell is present
-if command -v gnome-shell >/dev/null 2>&1 && [[ -x "${REPO_ROOT}/orchestrator/install-gnome-extension.sh" ]]; then
-  echo "  Installing GNOME top-bar Fleet-Control extension..."
-  "${REPO_ROOT}/orchestrator/install-gnome-extension.sh" || true
+  # Auto-install & enable the native GNOME top-bar `● Fleet-Control` extension when GNOME Shell is present
+  if command -v gnome-shell >/dev/null 2>&1 && [[ -x "${REPO_ROOT}/orchestrator/install-gnome-extension.sh" ]]; then
+    echo "  Installing GNOME top-bar Fleet-Control extension..."
+    "${REPO_ROOT}/orchestrator/install-gnome-extension.sh" || true
+  fi
 fi
 
 if [[ "$PULL_MODELS" -eq 1 ]]; then
@@ -202,5 +261,12 @@ fi
 
 echo ""
 echo "Node setup complete for ${NODE_NAME} (${NODE_IP}:${AGENT_PORT})."
-echo "  • Agent status: systemctl --user status fleet-node-agent.service"
-echo "  • Launch widget: node-setup"
+if [[ "$HEADLESS" -eq 1 ]]; then
+  echo "  • Mode:          HEADLESS SERVER (system service, no UI)"
+  echo "  • Agent status:  sudo systemctl status fleet-node-agent.service"
+  echo "  • Terminal CLI:  fleet-node status | enable | disable | start | stop | models | model <name> | unload"
+else
+  echo "  • Agent status:  systemctl --user status fleet-node-agent.service"
+  echo "  • Terminal CLI:  fleet-node status | enable | disable | start | stop | models | model <name> | unload"
+  echo "  • Launch widget: node-setup"
+fi

@@ -21,7 +21,7 @@ STATE_DIR="${HOME}/.config/fleet-v2"
 STAMP_FILE="${STATE_DIR}/install.sha256"
 SYSTEMD_DIR="${HOME}/.config/systemd/user"
 
-chmod +x "${DIR}/node/setup-node.sh" "${DIR}/node/node_agent.py" "${DIR}/node/node_widget.py" \
+chmod +x "${DIR}/node/setup-node.sh" "${DIR}/node/node_agent.py" "${DIR}/node/node_widget.py" "${DIR}/node/fleet_node_cli.py" \
          "${DIR}/orchestrator/setup-orchestrator.sh" "${DIR}/orchestrator/orchestrator_widget.py" \
          "${DIR}/mcp_server/server.py" "${DIR}/uninstall.sh" "${DIR}/pair-key.sh" "${DIR}/sync-ollama-models.sh"
 
@@ -46,14 +46,20 @@ PYEOF
 
 detect_existing_install() {
   local found=0
+  [[ -f "/etc/systemd/system/fleet-node-agent.service" ]] && found=1
   [[ -f "${SYSTEMD_DIR}/fleet-node-agent.service" ]] && found=1
   [[ -f "${SYSTEMD_DIR}/fleet-orchestrator-widget.service" ]] && found=1
   [[ -x "${HOME}/.local/bin/node-setup" ]] && found=1
+  [[ -x "${HOME}/.local/bin/fleet-node" ]] && found=1
   [[ -x "${HOME}/.local/bin/fleet-ui" ]] && found=1
   return $((found == 0))
 }
 
 detect_saved_mode() {
+  if [[ -f "/etc/systemd/system/fleet-node-agent.service" ]]; then
+    echo "--node-server"
+    return
+  fi
   local has_node=0 has_orch=0
   [[ -f "${SYSTEMD_DIR}/fleet-node-agent.service" || -x "${HOME}/.local/bin/node-setup" ]] && has_node=1
   [[ -f "${SYSTEMD_DIR}/fleet-orchestrator-widget.service" || -x "${HOME}/.local/bin/fleet-ui" ]] && has_orch=1
@@ -69,6 +75,7 @@ detect_saved_mode() {
 load_saved_node_args() {
   SAVED_NODE_ARGS=()
   local svc="${SYSTEMD_DIR}/fleet-node-agent.service"
+  [[ -f "/etc/systemd/system/fleet-node-agent.service" ]] && svc="/etc/systemd/system/fleet-node-agent.service"
   [[ -f "$svc" ]] || return 0
   local parsed
   parsed="$(python3 - "$svc" <<'PYEOF'
@@ -169,14 +176,16 @@ else
   echo "=========================================="
   echo "  OpenCode Fleet v2 — Setup Selector"
   echo "=========================================="
-  echo "  1) Worker Node      (Ollama + Node Agent + Node Widget)"
-  echo "  2) Orchestrator     (OpenCode 3-Mode MCP + Orchestrator Widget)"
-  echo "  3) Both             (Controller + Local Worker, e.g. ASUS)"
-  read -rp "Choose setup type [1/2/3]: " CHOICE
+  echo "  1) Worker Node        (Ollama + Node Agent + Node Widget)"
+  echo "  2) Orchestrator       (OpenCode 4-Mode MCP + Orchestrator Widget)"
+  echo "  3) Both               (Controller + Local Worker, e.g. ASUS)"
+  echo "  4) Server Worker Node (Headless, no UI, system service + fleet-node CLI)"
+  read -rp "Choose setup type [1/2/3/4]: " CHOICE
   case "$CHOICE" in
     1) MODE="--node" ;;
     2) MODE="--orchestrator" ;;
     3) MODE="--both" ;;
+    4) MODE="--node-server" ;;
     *) echo "Invalid choice." >&2; exit 1 ;;
   esac
 fi
@@ -200,6 +209,13 @@ case "$MODE" in
     "${DIR}/node/setup-node.sh" "$@"
     save_fingerprint
     ;;
+  --node-server|--headless)
+    if [[ ! -f "${STATE_DIR}/node.token" ]]; then
+      "${DIR}/pair-key.sh" --node
+    fi
+    "${DIR}/node/setup-node.sh" --headless "$@"
+    save_fingerprint
+    ;;
   --orchestrator)
     if [[ ! -f "${STATE_DIR}/node.token" ]]; then
       "${DIR}/pair-key.sh" --orchestrator
@@ -221,7 +237,7 @@ case "$MODE" in
     sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'
     ;;
   *)
-    echo "Unknown option: $MODE (use --node, --orchestrator, or --both)" >&2
+    echo "Unknown option: $MODE (use --node, --node-server, --orchestrator, or --both)" >&2
     exit 1
     ;;
 esac

@@ -592,6 +592,62 @@ class FleetV2Tests(unittest.TestCase):
             self.assertEqual(res["results"][0]["task_id"], "t2")
             self.assertEqual(res["results"][0]["status"], "blocked_by_dependency")
 
+    def test_fleet_client_discovered_node_lookup_and_persistence(self):
+        from orchestrator.fleet_client import FleetClient
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "fleet.json"
+            cfg_path.write_text(json.dumps({"zerotier_subnet": "10.206.180.0/24", "nodes": []}), encoding="utf-8")
+            st = FleetStateStore(state_path=Path(td) / "state.json", fleet_config_path=cfg_path)
+            client = FleetClient(fleet_config_path=cfg_path, state_store=st, token="")
+            client._discovered_path = Path(td) / "discovered_nodes.json"
+            client._discovered_nodes = {
+                "10.206.180.77": {
+                    "id": "srv-gpu1",
+                    "name": "GPU-Server-1",
+                    "ip": "10.206.180.77",
+                    "agent_port": 9100,
+                    "ollama_port": 11434,
+                    "is_local": False,
+                    "role": "worker",
+                    "enabled": False,
+                    "auto_discovered": True,
+                }
+            }
+            client._save_discovered_nodes()
+            reloaded = client._load_discovered_nodes()
+            self.assertIn("10.206.180.77", reloaded)
+            self.assertIsNotNone(client.find_node("srv-gpu1"))
+            self.assertEqual(client.find_node("GPU-Server-1")["ip"], "10.206.180.77")
+
+    def test_fleet_node_cli_against_local_agent(self):
+        from http.server import ThreadingHTTPServer
+        import threading
+        from node.node_agent import make_handler
+        from node import fleet_node_cli
+
+        with tempfile.TemporaryDirectory() as td:
+            ctrl = NodeController(
+                node_id="srv-test",
+                node_name="Headless-Test",
+                state_dir=Path(td),
+                dry_run_systemctl=True,
+            )
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(ctrl))
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            base = f"http://127.0.0.1:{port}"
+            try:
+                self.assertEqual(fleet_node_cli.main(["--agent-url", base, "probe"]), 0)
+                self.assertEqual(fleet_node_cli.main(["--agent-url", base, "disable"]), 0)
+                self.assertFalse(ctrl.orchestrator_control_enabled)
+                self.assertEqual(fleet_node_cli.main(["--agent-url", base, "enable"]), 0)
+                self.assertTrue(ctrl.orchestrator_control_enabled)
+                self.assertEqual(fleet_node_cli.main(["--agent-url", base, "status", "--json"]), 0)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

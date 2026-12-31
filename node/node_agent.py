@@ -722,7 +722,7 @@ def make_handler(ctrl: NodeController):
         def do_GET(self) -> None:
             path = self.path.split("?", 1)[0]
             if path == "/health":
-                self._send_json(200, {"ok": True, "node_id": ctrl.node_id})
+                self._send_json(200, {"ok": True, "node_id": ctrl.node_id, "node_name": ctrl.node_name})
                 return
             if not self._authorized():
                 self._send_json(401, {"ok": False, "error": "Unauthorized"})
