@@ -213,13 +213,7 @@ def main() -> int:
             return
         last_prompted_key = key
         assign_popup = TaskAssignPopup(plan_path_str, client=orch_inspect.client)
-        assign_popup.execution_ready.connect(
-            lambda ids: _show_mode_switch(
-                "fleet-execute",
-                "go",
-                f"{len(ids)} task(s) assigned and ready to execute.",
-            )
-        )
+        assign_popup.execution_ready.connect(lambda _ids: _open_status_win())
         assign_popup.show()
         assign_popup.raise_()
         assign_popup.activateWindow()
@@ -241,13 +235,7 @@ def main() -> int:
             return
         last_analyze_key = key
         analyze_popup = AnalyzeAssignPopup(plan_path_str, client=orch_inspect.client)
-        analyze_popup.action_dispatched.connect(
-            lambda mode_out, ids: _show_mode_switch(
-                "fleet-execute" if mode_out == "execute" else "fleet-analyze",
-                "fix or redo the failed checks in .fleet/plan.json" if mode_out == "execute" else "verify",
-                f"{len(ids)} item(s) queued.",
-            )
-        )
+        analyze_popup.action_dispatched.connect(lambda _mode_out, _ids: _open_status_win())
         analyze_popup.show()
         analyze_popup.raise_()
         analyze_popup.activateWindow()

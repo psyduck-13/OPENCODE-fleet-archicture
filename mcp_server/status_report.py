@@ -75,14 +75,33 @@ def render_status_markdown(plan: dict[str, Any]) -> str:
         "val_failed": sum(1 for c in checks if str(c.get("status")).lower() == "failed"),
     }
 
+    cx_tier = str(plan.get("complexity_tier") or "").upper()
+    cx_score = plan.get("complexity_score")
+    phases = list(plan.get("phases") or [])
+    cx_badge = f" · **Complexity:** `{cx_tier}` ({cx_score}/10, {len(phases)} phase(s))" if cx_tier and phases else ""
     lines: list[str] = [
         f"# Fleet Status Report — {plan.get('title') or 'Untitled Plan'}",
         "",
-        f"> **Updated:** {now_str} · **Plan Status:** `{str(plan.get('status') or 'planned').upper()}` · **Planning Model:** `{plan.get('master') or 'unknown'}`",
+        f"> **Updated:** {now_str} · **Plan Status:** `{str(plan.get('status') or 'planned').upper()}` · **Planning Model:** `{plan.get('master') or 'unknown'}`{cx_badge}",
         "",
     ]
     if plan.get("summary"):
         lines.extend([str(plan["summary"]).strip(), ""])
+
+    if phases:
+        lines.extend([
+            "## Phase Gates",
+            "",
+            "| Phase | Title | Gate Checks | Gate Status |",
+            "|---|---|---|---|",
+        ])
+        for p in phases:
+            pid = str(p.get("id") or "")
+            ptitle = str(p.get("title") or pid).replace("|", "/")
+            gids = ", ".join(p.get("gate_check_ids") or []) or "—"
+            gst = str(p.get("gate_status") or "pending").upper()
+            lines.append(f"| `{pid}` | {ptitle} | {gids} | `{gst}` |")
+        lines.append("")
 
     lines.extend([
         "## Overview",

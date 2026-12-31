@@ -12,8 +12,13 @@ While `fleet-plan` is the active agent, do NOT edit production source files or c
      - **Keep 1 target file per worker task** (split `module.js` and `module.test.js` into separate tasks) to cut latency and prevent output truncation.
      - **Keep `context_files` small (`≤ 8 KB` total)** — never attach huge data dumps or full design docs; describe interfaces concisely in `instruction` instead.
    - **Sequential ASUS GUI apply steps** (executed by OpenCode itself through the enabled `blender` / `freecad` / `kicad` MCP — never mutate the same GUI scene concurrently).
-5. Create a concrete **verification checklist** (with runnable `verify_cmd` commands: tests/asserts for Coding, `.FCStd`/`.step` checks for CAD, `.blend`/`.glb` checks for Blender, `kicad-cli` ERC/DRC for PCB).
-6. Save the complete plan and checklist by calling `fleet_save_plan`. For EVERY task include:
+5. **Complexity Bifurcation & Phase Gates:** Score the problem (0–10) across 5 signals (0–2 pts each): files/modules (`1–2`→0, `3–5`→1, `6+`→2), dependency depth (`1`→0, `2`→1, `3+`→2), domains touched (`1`→0, `2`→1, `3+`→2), risk/external integration (`stdlib`→0, `io/db/subprocess`→1, `auth/network/gui/cad/blender/pcb`→2), verification density (`≤2`→0, `3–5`→1, `6+`→2).
+   - **0–2 pts (`simple`):** **1 phase** (`p1`).
+   - **3–5 pts (`moderate`):** **2 phases** (`p1` Foundation, `p2` Integration & Verification).
+   - **6–10 pts (`complex`):** **3–5 phases** (Foundation → Core Modules (parallel) → Integration → Verification Gate).
+   - Assign `phase_id` to every task and check, and attach `gate_check_ids` for each phase.
+6. Create a concrete **verification checklist** (with runnable `verify_cmd` commands: tests/asserts for Coding, `.FCStd`/`.step` checks for CAD, `.blend`/`.glb` checks for Blender, `kicad-cli` ERC/DRC for PCB).
+7. Save the complete plan, `complexity_score`, `complexity_tier`, `phases`, and checklist by calling `fleet_save_plan`. For EVERY task include:
    - **`role`**: one of `coding` (software/frontend), `graphics` (Blender/3D/design), `math`, `research`, `analyzer` (verification/certification), `cad`, `pcb`, or `general`.
    - **`skills_needed`**: short list of required skills (e.g. `["python", "tests"]` or `["bpy", "3d-modeling"]`).
    - **`depends_on`**: list of prerequisite task IDs (e.g. `["t1"]`) so the Role Assignment Popup prevents running dependent tasks before their prerequisites pass.

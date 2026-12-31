@@ -11,11 +11,13 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 import urllib.error
 import urllib.request
@@ -38,7 +40,7 @@ from mcp_server.executor import (
     extract_files,
 )
 from mcp_server.history_log import get_history_summary, recommend_endpoints, record_outcome
-from mcp_server.planner import PlanStore
+from mcp_server.planner import PlanStore, compute_phase_gate_status, compute_task_waves
 from mcp_server.status_report import render_status_markdown, write_status_report
 
 
@@ -80,7 +82,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "fleet_save_plan",
-        "description": "Save a structured task breakdown and verification checklist created in Planning Mode to .fleet/plan.json.",
+        "description": "Save a phase-structured task breakdown and verification checklist to .fleet/plan.json. ALWAYS score complexity (0-10): simple (0-2) -> 1 phase; moderate (3-5) -> 2 phases; complex (6-10) -> 3-5 phases. Each phase holds interdependent tasks (depends_on) and verification gate checks (gate_check_ids).",
         "inputSchema": {
             "type": "object",
             "required": ["title", "tasks", "checklist"],
@@ -88,12 +90,26 @@ TOOLS: list[dict[str, Any]] = [
                 "workspace_dir": {"type": "string"},
                 "title": {"type": "string"},
                 "summary": {"type": "string"},
+                "complexity_score": {"type": "integer", "minimum": 0, "maximum": 10},
+                "complexity_tier": {"type": "string", "enum": ["simple", "moderate", "complex"]},
+                "phases": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": {"type": "string"},
+                            "title": {"type": "string"},
+                            "gate_check_ids": {"type": "array", "items": {"type": "string"}},
+                        },
+                    },
+                },
                 "tasks": {
                     "type": "array",
                     "items": {
                         "type": "object",
                         "properties": {
                             "id": {"type": "string"},
+                            "phase_id": {"type": "string"},
                             "title": {"type": "string"},
                             "instruction": {"type": "string"},
                             "complexity": {"type": "string", "enum": ["low", "medium", "high"]},
@@ -115,6 +131,7 @@ TOOLS: list[dict[str, Any]] = [
                         "type": "object",
                         "properties": {
                             "id": {"type": "string"},
+                            "phase_id": {"type": "string"},
                             "description": {"type": "string"},
                             "verify_cmd": {"type": "string"},
                             "task_id": {"type": "string"},
@@ -281,29 +298,54 @@ def _default_ws(args: dict[str, Any]) -> str:
     return str(args.get("workspace_dir") or os.getcwd())
 
 
-def _dispatch_openai_peer(task: dict[str, Any], endpoint_id: str, ws: str) -> dict[str, Any]:
-    """Execute a task directly via an OpenAI-compatible peer configured in masters.json."""
+def _find_opencode_bin() -> str | None:
+    found = shutil.which("opencode")
+    if found:
+        return found
+    for cand in (Path.home() / ".opencode" / "bin" / "opencode", Path.home() / ".local" / "bin" / "opencode"):
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
+    return None
+
+
+def _dispatch_openai_peer(
+    task: dict[str, Any],
+    endpoint_id: str,
+    ws: str,
+    store: FleetStateStore | None = None,
+) -> dict[str, Any]:
+    """Execute a task STRICTLY on the assigned cloud/peer endpoint.
+
+    Uses direct HTTP `/chat/completions` when `base_url` + `api_key` are configured
+    (e.g. local DeepSeek DGX proxy), and falls back to `opencode run -m <provider>/<model>`
+    for OpenCode OAuth-backed providers (NVIDIA, OpenAI) — never redirecting to another endpoint.
+    """
     masters_cfg = load_masters_config().get("masters", {})
     info = masters_cfg.get(endpoint_id) or {}
     base_url = str(info.get("base_url") or "").rstrip("/")
-    model = str(info.get("model") or endpoint_id)
+    provider = str(info.get("provider") or endpoint_id).strip()
+    model = str(info.get("model") or endpoint_id).strip()
+    effort = ""
+    if store is not None:
+        st_data = store.read()
+        sel_m = str((st_data.get("selected_models") or {}).get(endpoint_id) or "").strip()
+        if sel_m:
+            model = sel_m
+        sel_e = str((st_data.get("selected_efforts") or {}).get(endpoint_id) or "").strip().lower()
+        if sel_e and sel_e != "default":
+            effort = sel_e
+
     api_key = str(info.get("api_key") or "").strip()
     if not api_key:
         env_map = {"nemotron": "NVIDIA_API_KEY", "openai": "OPENAI_API_KEY", "deepseek": "DEEPSEEK_API_KEY"}
         api_key = os.environ.get(env_map.get(endpoint_id, ""), "").strip()
-    if not base_url or not api_key:
-        return {
-            "status": "dispatch_pending",
-            "model": model,
-            "error": f"No direct API key/base_url for peer '{endpoint_id}' — run it directly via that endpoint.",
-        }
 
     workspace = Path(ws).resolve()
     try:
         clean_targets = [_validate_rel_path(p, workspace) for p in (task.get("target_files") or [])]
         clean_context = [_validate_rel_path(p, workspace) for p in (task.get("context_files") or [])]
     except ValueError as exc:
-        return {"status": "error", "model": model, "error": str(exc)}
+        return {"status": "error", "model": model, "transport": "none", "error": str(exc)}
 
     blobs = _build_context_blobs(workspace, clean_targets, clean_context)
     sys_msg = (
@@ -315,32 +357,72 @@ def _dispatch_openai_peer(task: dict[str, Any], endpoint_id: str, ws: str) -> di
         f"TARGET FILES: {', '.join(clean_targets)}\n\n"
         + ("CONTEXT FILES:\n" + "\n\n".join(blobs) if blobs else "")
     )
-    payload = json.dumps({
-        "model": model,
-        "messages": [{"role": "system", "content": sys_msg}, {"role": "user", "content": user_msg}],
-        "temperature": 0.15,
-        "stream": False,
-    }).encode("utf-8")
-    req = urllib.request.Request(
-        f"{base_url}/chat/completions",
-        data=payload,
-        headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
-        method="POST",
-    )
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    try:
-        with opener.open(req, timeout=120) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="replace"))
-        choices = data.get("choices") or []
-        raw = str((choices[0].get("message") or {}).get("content", "")) if choices else ""
-    except Exception as exc:
-        return {"status": "error", "model": model, "error": f"{type(exc).__name__}: {exc}"}
+
+    raw = ""
+    transport = "http"
+    if base_url and api_key:
+        payload = json.dumps({
+            "model": model,
+            "messages": [{"role": "system", "content": sys_msg}, {"role": "user", "content": user_msg}],
+            "temperature": 0.15,
+            "stream": False,
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            f"{base_url}/chat/completions",
+            data=payload,
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
+            method="POST",
+        )
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        try:
+            with opener.open(req, timeout=120) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            choices = data.get("choices") or []
+            raw = str((choices[0].get("message") or {}).get("content", "")) if choices else ""
+        except Exception as exc:
+            return {"status": "error", "model": model, "transport": "http", "error": f"{type(exc).__name__}: {exc}"}
+    else:
+        oc_bin = _find_opencode_bin()
+        if not oc_bin:
+            return {
+                "status": "error",
+                "model": model,
+                "transport": "none",
+                "error": f"No direct API key/base_url and `opencode` CLI not found for peer '{endpoint_id}'.",
+            }
+        # Some providers (e.g. NVIDIA) use namespaced model IDs like "nvidia/nemotron-..."
+        # so OpenCode expects "<provider>/<model>" -> "nvidia/nvidia/nemotron-...".
+        if model.startswith("opencode/") or model.startswith(f"{provider}/{provider}/"):
+            model_ref = model
+        else:
+            model_ref = f"{provider}/{model}"
+        if effort:
+            model_ref = f"{model_ref}#{effort}"
+        transport = "opencode-cli"
+        prompt = f"{sys_msg}\n\n{user_msg}"
+        try:
+            proc = subprocess.run(
+                [oc_bin, "run", "-m", model_ref, "--archived", "--format", "default", prompt],
+                cwd=str(workspace),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=180,
+            )
+            if proc.returncode != 0 and not (proc.stdout or "").strip():
+                err_txt = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()[:300]
+                return {"status": "error", "model": model, "transport": transport, "error": f"opencode run failed: {err_txt}"}
+            raw = proc.stdout or ""
+        except subprocess.TimeoutExpired:
+            return {"status": "error", "model": model, "transport": transport, "error": f"opencode run timed out (180s) for {model_ref}"}
+        except Exception as exc:
+            return {"status": "error", "model": model, "transport": transport, "error": f"{type(exc).__name__}: {exc}"}
 
     extracted = extract_files(raw, clean_targets)
     generated = {p: extracted[p] for p in clean_targets if p in extracted}
     missing = [p for p in clean_targets if p not in generated]
     if missing:
-        return {"status": "missing_files", "model": model, "error": f"Missing target file blocks: {', '.join(missing)}"}
+        return {"status": "missing_files", "model": model, "transport": transport, "error": f"Missing target file blocks: {', '.join(missing)}"}
 
     with _get_workspace_lock(workspace):
         ok, verify_out = _run_verify(workspace, generated, str(task.get("verify_cmd") or ""))
@@ -350,6 +432,7 @@ def _dispatch_openai_peer(task: dict[str, Any], endpoint_id: str, ws: str) -> di
     return {
         "status": "passed" if ok else "verify_failed",
         "model": model,
+        "transport": transport,
         "error": "" if ok else verify_out[:300],
     }
 
@@ -371,200 +454,83 @@ def _execute_batch(args: dict[str, Any], client: FleetClient, executor: FleetExe
 
     client.store.set_mode("auto-execute" if _is_fast_mode(client) else "execute")
     nodes = client.get_all_nodes()
-    eligible = [
-        n for n in nodes
+    eligible_by_id = {
+        str(n.get("id") or ""): n
+        for n in nodes
         if n.get("online") and n.get("enabled_by_user")
         and not (n.get("agent_online") and not n.get("orchestrator_control_enabled", True))
-    ]
+    }
+    eligible = list(eligible_by_id.values())
 
     max_retries = int(args.get("max_retries", 2))
     cloud_masters = {"deepseek", "nemotron", "openai"}
     agy_aliases = {"antigravity", "agy-cli", "agy"}
     ag_bridge = AntigravityBridge()
 
-    # Pre-route tasks explicitly assigned ONLY to Antigravity or Cloud Masters
     results: list[dict[str, Any]] = []
     results_lock = threading.Lock()
     t_batch0 = time.monotonic()
-    ollama_queue: list[dict[str, Any]] = []
-    agy_queue: list[dict[str, Any]] = []
 
+    wave_info = compute_task_waves(plan.get("tasks", []))
+    wave_of: dict[str, int] = wave_info["waves"]
     passed_ids = {str(t.get("id") or "") for t in plan.get("tasks", []) if str(t.get("status") or "").lower() == "passed"}
+    failed_ids: set[str] = set()
+    remaining_pending: dict[str, dict[str, Any]] = {str(t.get("id") or "task"): t for t in pending}
+    waves_executed = 0
 
-    for task in pending:
+    def _run_one_task(ep_id: str, task: dict[str, Any], wave_num: int) -> None:
         tid = str(task.get("id") or "task")
-        deps = [str(d).strip() for d in (task.get("depends_on") or []) if str(d).strip()]
-        unmet = [d for d in deps if d not in passed_ids]
-        if unmet:
-            results.append({
-                "task_id": tid,
-                "node": "",
-                "model": "",
-                "status": "blocked_by_dependency",
-                "elapsed_s": 0.0,
-                "target_files": list(task.get("target_files") or []),
-                "attempts": 0,
-                "error": f"Unmet depends_on: {', '.join(unmet)}",
-            })
-            continue
-        eps = [str(e).strip().lower() for e in (task.get("assigned_endpoints") or []) if str(e).strip()]
-        if not eps:
-            ollama_queue.append(task)
-            continue
-        has_ollama = any(e not in cloud_masters and e not in agy_aliases for e in eps)
-        has_agy = any(e in agy_aliases for e in eps)
-        has_cloud = any(e in cloud_masters for e in eps)
-        if has_ollama:
-            ollama_queue.append(task)
-        elif has_agy:
-            agy_queue.append(task)
-        elif has_cloud:
-            assigned_label = eps[0]
-            t0 = time.monotonic()
-            peer_res = _dispatch_openai_peer(task, assigned_label, ws)
-            elapsed = round(time.monotonic() - t0, 2)
-            st = str(peer_res.get("status") or "dispatch_pending")
-            err = str(peer_res.get("error") or "")
-            mdl = str(peer_res.get("model") or assigned_label)
-            try:
-                store.update_task(tid, status=st, last_worker=f"{assigned_label}:{mdl}".strip(":"), last_error=err[:400], attempts=1 if st != "dispatch_pending" else 0)
-            except Exception:
-                pass
-            if st != "dispatch_pending":
-                record_outcome(
-                    phase="execute",
-                    task_id=tid,
-                    role=str(task.get("role") or "coding"),
-                    skills_needed=list(task.get("skills_needed") or []),
-                    endpoint=assigned_label,
-                    model=mdl,
-                    status=st,
-                    elapsed_s=elapsed,
-                    attempts=1,
-                    error=err[:300] if st != "passed" else "",
-                )
-            results.append({
-                "task_id": tid,
-                "node": assigned_label,
-                "model": mdl,
-                "assigned_endpoint": assigned_label,
-                "status": st,
-                "elapsed_s": elapsed,
-                "target_files": list(task.get("target_files") or []),
-                "attempts": 1 if st != "dispatch_pending" else 0,
-                "error": err[:300],
-            })
-
-    # Run any tasks assigned directly to Antigravity (agy-cli)
-    for task in agy_queue:
-        tid = str(task.get("id") or "task")
+        started_at = round(time.time(), 3)
         t0 = time.monotonic()
+        st = "failed"
+        mdl = ep_id
+        err = ""
+        attempts = 1
+        transport = ""
+
         try:
-            store.update_task(tid, status="running", last_worker="agy-cli")
+            store.update_task(tid, status="running", last_worker=ep_id)
         except Exception:
             pass
-        try:
-            client.store.update(active_tasks={"antigravity": tid})
-        except Exception:
-            pass
-        try:
-            res = ag_bridge.escalate_task(
-                instruction=str(task.get("instruction") or ""),
-                workspace_dir=ws,
-                target_files=list(task.get("target_files") or []),
-                context_files=list(task.get("context_files") or []),
-                verify_cmd=str(task.get("verify_cmd") or ""),
-                task_id=tid,
-                auto_apply=True,
-            )
-        finally:
+
+        if ep_id == "agy-cli":
+            transport = "agy-cli"
             try:
-                client.store.update(active_tasks={"antigravity": ""})
+                client.store.update(active_tasks={"antigravity": tid})
             except Exception:
                 pass
-        elapsed = round(time.monotonic() - t0, 2)
-        st = str(res.get("status") or "failed")
-        try:
-            store.update_task(tid, status=st, last_worker="agy-cli", last_error=str(res.get("error", ""))[:400] if st != "passed" else "")
-        except Exception:
-            pass
-        record_outcome(
-            phase="execute",
-            task_id=tid,
-            role=str(task.get("role") or "coding"),
-            skills_needed=list(task.get("skills_needed") or []),
-            endpoint="agy-cli",
-            model="agy-cli",
-            status=st,
-            elapsed_s=elapsed,
-            attempts=1,
-            error=str(res.get("error", ""))[:300] if st != "passed" else "",
-        )
-        with results_lock:
-            results.append({
-                "task_id": tid,
-                "node": "agy-cli",
-                "model": "agy-cli",
-                "status": st,
-                "elapsed_s": elapsed,
-                "target_files": list(task.get("target_files") or []),
-                "attempts": 1,
-                "error": str(res.get("error", ""))[:300] if st != "passed" else "",
-            })
+            try:
+                res = ag_bridge.escalate_task(
+                    instruction=str(task.get("instruction") or ""),
+                    workspace_dir=ws,
+                    target_files=list(task.get("target_files") or []),
+                    context_files=list(task.get("context_files") or []),
+                    verify_cmd=str(task.get("verify_cmd") or ""),
+                    task_id=tid,
+                    auto_apply=True,
+                )
+            finally:
+                try:
+                    client.store.update(active_tasks={"antigravity": ""})
+                except Exception:
+                    pass
+            st = str(res.get("status") or "failed")
+            mdl = str(res.get("model") or "agy-cli")
+            err = str(res.get("error", ""))[:400] if st != "passed" else ""
+            worker_label = f"agy-cli:{mdl}" if mdl and mdl != "agy-cli" else "agy-cli"
 
-    if ollama_queue and not eligible:
-        for task in ollama_queue:
-            tid = str(task.get("id") or "task")
-            results.append({
-                "task_id": tid,
-                "node": "",
-                "model": "",
-                "status": "escalate_to_master",
-                "elapsed_s": 0.0,
-                "target_files": list(task.get("target_files") or []),
-                "attempts": 0,
-                "error": "No online, enabled, unlocked worker nodes available.",
-            })
-        ollama_queue = []
+        elif ep_id in cloud_masters:
+            peer_res = _dispatch_openai_peer(task, ep_id, ws, store=client.store)
+            st = str(peer_res.get("status") or "error")
+            mdl = str(peer_res.get("model") or ep_id)
+            transport = str(peer_res.get("transport") or "http")
+            err = str(peer_res.get("error") or "")[:400] if st != "passed" else ""
+            worker_label = f"{ep_id}:{mdl}".strip(":")
 
-    queue_lock = threading.Lock()
-    queue_items = list(ollama_queue)
-
-    def _pop_for_node(node_id: str) -> dict[str, Any] | None:
-        with queue_lock:
-            if not queue_items:
-                return None
-            # Prefer a task explicitly assigned to this node via assigned_endpoints or assigned_node
-            for idx, item in enumerate(queue_items):
-                eps = [str(e).strip() for e in (item.get("assigned_endpoints") or []) if str(e).strip()]
-                if eps:
-                    if node_id in eps:
-                        return queue_items.pop(idx)
-                    continue
-                assigned = str(item.get("assigned_node") or "auto")
-                if assigned == node_id:
-                    return queue_items.pop(idx)
-            # Only steal unassigned tasks (avoid hijacking a task pinned strictly to another node)
-            for idx, item in enumerate(queue_items):
-                eps = [str(e).strip() for e in (item.get("assigned_endpoints") or []) if str(e).strip()]
-                if not eps:
-                    return queue_items.pop(idx)
-            return None
-
-    def _worker(node: dict[str, Any]) -> None:
-        nid = str(node.get("id") or "")
-        while True:
-            task = _pop_for_node(nid)
-            if task is None:
-                return
-            tid = str(task.get("id") or "task")
+        else:
+            transport = "ollama"
             assigned = str(task.get("assigned_node") or "auto")
-            pref_model = str(task.get("preferred_model") or "") if assigned in (nid, "auto", "") else ""
-            t0 = time.monotonic()
-            try:
-                store.update_task(tid, status="running", last_worker=nid)
-            except Exception:
-                pass
+            pref_model = str(task.get("preferred_model") or "") if assigned in (ep_id, "auto", "") else ""
             try:
                 res = executor.execute_task(
                     instruction=str(task.get("instruction") or ""),
@@ -572,7 +538,7 @@ def _execute_batch(args: dict[str, Any], client: FleetClient, executor: FleetExe
                     target_files=list(task.get("target_files") or []),
                     context_files=list(task.get("context_files") or []),
                     verify_cmd=str(task.get("verify_cmd") or ""),
-                    preferred_node=nid,
+                    preferred_node=ep_id,
                     preferred_model=pref_model,
                     max_retries=max_retries,
                     auto_apply=True,
@@ -580,56 +546,207 @@ def _execute_batch(args: dict[str, Any], client: FleetClient, executor: FleetExe
                     strict_node=True,
                 )
             except Exception as exc:
-                res = {"status": "failed", "node": nid, "model": pref_model, "last_error": str(exc)}
-            elapsed = round(time.monotonic() - t0, 2)
+                res = {"status": "failed", "node": ep_id, "model": pref_model, "last_error": str(exc)}
             st = str(res.get("status") or "failed")
-            worker_label = f"{res.get('node', nid)}:{res.get('model', '')}".strip(":")
-            try:
-                store.update_task(
-                    tid,
-                    status=st,
-                    last_worker=worker_label,
-                    last_error=str(res.get("last_error", res.get("reason", "")))[:400],
-                    attempts=len(res.get("attempts") or []),
-                )
-            except Exception:
-                pass
-            record_outcome(
-                phase="execute",
-                task_id=tid,
-                role=str(task.get("role") or "coding"),
-                skills_needed=list(task.get("skills_needed") or []),
-                endpoint=str(res.get("node", nid)),
-                model=str(res.get("model", "")),
-                status=st,
-                elapsed_s=elapsed,
-                attempts=len(res.get("attempts") or []),
-                error=str(res.get("last_error", res.get("reason", "")))[:300] if st != "passed" else "",
-            )
-            with results_lock:
+            mdl = str(res.get("model") or "")
+            attempts = len(res.get("attempts") or []) or 1
+            err = str(res.get("last_error", res.get("reason", "")))[:400] if st != "passed" else ""
+            worker_label = f"{ep_id}:{mdl}".strip(":")
+
+        finished_at = round(time.time(), 3)
+        elapsed = round(time.monotonic() - t0, 2)
+        try:
+            store.update_task(tid, status=st, last_worker=worker_label, last_error=err, attempts=attempts)
+        except Exception:
+            pass
+        record_outcome(
+            phase="execute",
+            task_id=tid,
+            role=str(task.get("role") or "coding"),
+            skills_needed=list(task.get("skills_needed") or []),
+            endpoint=ep_id,
+            model=mdl,
+            status=st,
+            elapsed_s=elapsed,
+            attempts=attempts,
+            error=err[:300] if st != "passed" else "",
+        )
+        with results_lock:
+            if st == "passed":
+                passed_ids.add(tid)
+            else:
+                failed_ids.add(tid)
+            results.append({
+                "task_id": tid,
+                "wave": wave_num,
+                "depends_on": list(task.get("depends_on") or []),
+                "node": ep_id,
+                "assigned_endpoint": ep_id,
+                "model": mdl,
+                "transport": transport,
+                "status": st,
+                "started_at": started_at,
+                "finished_at": finished_at,
+                "elapsed_s": elapsed,
+                "target_files": list(task.get("target_files") or []),
+                "attempts": attempts,
+                "error": err[:300] if st != "passed" else "",
+            })
+
+    # DAG Wave Scheduler:
+    # Run every ready task in parallel (1 thread per distinct endpoint, serial within an endpoint).
+    # As soon as a wave finishes and its tasks pass verification, newly unblocked dependents
+    # automatically launch in the next wave on their exact assigned endpoints!
+    while remaining_pending:
+        ready_now: list[dict[str, Any]] = []
+        for tid, task in list(remaining_pending.items()):
+            deps = [str(d).strip() for d in (task.get("depends_on") or []) if str(d).strip()]
+            if tid in wave_info["cycles"]:
                 results.append({
                     "task_id": tid,
-                    "node": res.get("node", nid),
-                    "model": res.get("model", ""),
-                    "status": st,
-                    "elapsed_s": elapsed,
+                    "wave": wave_of.get(tid, 0),
+                    "depends_on": deps,
+                    "node": "",
+                    "assigned_endpoint": (task.get("assigned_endpoints") or [""])[0],
+                    "model": "",
+                    "status": "blocked_by_dependency",
+                    "started_at": 0.0,
+                    "finished_at": 0.0,
+                    "elapsed_s": 0.0,
                     "target_files": list(task.get("target_files") or []),
-                    "attempts": len(res.get("attempts") or []),
-                    "error": str(res.get("last_error", res.get("reason", "")))[:300] if st != "passed" else "",
+                    "attempts": 0,
+                    "error": f"Circular depends_on detected: {', '.join(deps)}",
                 })
+                remaining_pending.pop(tid, None)
+                continue
+            if all(d in passed_ids for d in deps):
+                ready_now.append(task)
+                remaining_pending.pop(tid, None)
 
-    threads = [threading.Thread(target=_worker, args=(n,), daemon=True) for n in eligible] if queue_items else []
-    for th in threads:
-        th.start()
-    for th in threads:
-        th.join()
+        if not ready_now:
+            # Everything left is blocked by a failed or unscheduled prerequisite
+            for tid, task in remaining_pending.items():
+                deps = [str(d).strip() for d in (task.get("depends_on") or []) if str(d).strip()]
+                unmet = [d for d in deps if d not in passed_ids]
+                results.append({
+                    "task_id": tid,
+                    "wave": wave_of.get(tid, 0),
+                    "depends_on": deps,
+                    "node": "",
+                    "assigned_endpoint": (task.get("assigned_endpoints") or [""])[0],
+                    "model": "",
+                    "status": "blocked_by_dependency",
+                    "started_at": 0.0,
+                    "finished_at": 0.0,
+                    "elapsed_s": 0.0,
+                    "target_files": list(task.get("target_files") or []),
+                    "attempts": 0,
+                    "error": f"Unmet depends_on: {', '.join(unmet)}",
+                })
+            break
+
+        waves_executed += 1
+        endpoint_queues: dict[str, list[dict[str, Any]]] = {}
+        unassigned_queue: list[dict[str, Any]] = []
+
+        for task in ready_now:
+            tid = str(task.get("id") or "task")
+            eps = [str(e).strip() for e in (task.get("assigned_endpoints") or []) if str(e).strip()]
+            if not eps:
+                unassigned_queue.append(task)
+                continue
+            ep = eps[0]
+            ep_low = ep.lower()
+            if ep_low in agy_aliases:
+                endpoint_queues.setdefault("agy-cli", []).append(task)
+            elif ep_low in cloud_masters:
+                endpoint_queues.setdefault(ep_low, []).append(task)
+            else:
+                if ep not in eligible_by_id:
+                    err_msg = f"Assigned endpoint '{ep}' is offline, disabled, or locked (strict pin — not rerouted)."
+                    try:
+                        store.update_task(tid, status="failed", last_worker=ep, last_error=err_msg, attempts=0)
+                    except Exception:
+                        pass
+                    with results_lock:
+                        failed_ids.add(tid)
+                        results.append({
+                            "task_id": tid,
+                            "wave": wave_of.get(tid, waves_executed),
+                            "depends_on": list(task.get("depends_on") or []),
+                            "node": ep,
+                            "assigned_endpoint": ep,
+                            "model": "",
+                            "status": "failed",
+                            "started_at": round(time.time(), 3),
+                            "finished_at": round(time.time(), 3),
+                            "elapsed_s": 0.0,
+                            "target_files": list(task.get("target_files") or []),
+                            "attempts": 0,
+                            "error": err_msg,
+                        })
+                    continue
+                endpoint_queues.setdefault(ep, []).append(task)
+
+        unassigned_lock = threading.Lock()
+        unassigned_items = list(unassigned_queue)
+
+        def _pop_unassigned() -> dict[str, Any] | None:
+            with unassigned_lock:
+                return unassigned_items.pop(0) if unassigned_items else None
+
+        if unassigned_items and not eligible:
+            for task in unassigned_items:
+                tid = str(task.get("id") or "task")
+                failed_ids.add(tid)
+                results.append({
+                    "task_id": tid,
+                    "wave": wave_of.get(tid, waves_executed),
+                    "depends_on": list(task.get("depends_on") or []),
+                    "node": "",
+                    "assigned_endpoint": "",
+                    "model": "",
+                    "status": "escalate_to_master",
+                    "started_at": 0.0,
+                    "finished_at": 0.0,
+                    "elapsed_s": 0.0,
+                    "target_files": list(task.get("target_files") or []),
+                    "attempts": 0,
+                    "error": "No online, enabled, unlocked worker nodes available.",
+                })
+            unassigned_items = []
+
+        def _endpoint_worker(ep_id: str, pinned_tasks: list[dict[str, Any]], can_steal: bool, w_num: int = waves_executed) -> None:
+            for t in pinned_tasks:
+                _run_one_task(ep_id, t, wave_of.get(str(t.get("id") or ""), w_num))
+            if can_steal:
+                while True:
+                    t = _pop_unassigned()
+                    if t is None:
+                        return
+                    _run_one_task(ep_id, t, wave_of.get(str(t.get("id") or ""), w_num))
+
+        threads: list[threading.Thread] = []
+        started_eps: set[str] = set()
+        for ep_id, pinned_tasks in endpoint_queues.items():
+            started_eps.add(ep_id)
+            can_steal = ep_id in eligible_by_id
+            threads.append(threading.Thread(target=_endpoint_worker, args=(ep_id, pinned_tasks, can_steal, waves_executed), daemon=True))
+        if unassigned_items:
+            for nid in eligible_by_id:
+                if nid not in started_eps:
+                    threads.append(threading.Thread(target=_endpoint_worker, args=(nid, [], True, waves_executed), daemon=True))
+
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
 
     passed = sum(1 for r in results if r["status"] == "passed")
     passed_by_worker = sum(1 for r in results if r["status"] == "passed" and r.get("node") != "agy-cli")
     escalated = sum(1 for r in results if r["status"] == "escalate_to_master")
     failed = len(results) - passed - escalated
 
-    # Clear partial-batch selection and re-prompt popup if unassigned/pending tasks remain
     remaining_ids = [str(t.get("id") or "") for t in store.pending_tasks()]
     try:
         store.save_assignments({}, selected_task_ids=[])
@@ -644,10 +761,13 @@ def _execute_batch(args: dict[str, Any], client: FleetClient, executor: FleetExe
         "passed_by_worker": passed_by_worker,
         "escalated": escalated,
         "failed": failed,
+        "waves_executed": waves_executed,
+        "max_wave": wave_info["max_wave"],
         "remaining_pending_ids": remaining_ids,
+        "endpoints_used": sorted(set(r.get("node") for r in results if r.get("node"))),
         "nodes_used": [n.get("id") for n in eligible],
         "elapsed_s": round(time.monotonic() - t_batch0, 2),
-        "results": sorted(results, key=lambda r: r["task_id"]),
+        "results": sorted(results, key=lambda r: (r.get("wave", 0), r["task_id"])),
     }
 
 
@@ -819,6 +939,9 @@ def handle_tool_call(
             tasks=list(args.get("tasks", [])),
             checklist=list(args.get("checklist", [])),
             master=master_id,
+            phases=args.get("phases"),
+            complexity_score=args.get("complexity_score"),
+            complexity_tier=str(args.get("complexity_tier") or ""),
         )
         is_fast = _is_fast_mode(client)
         client.store.update(
@@ -826,7 +949,14 @@ def handle_tool_call(
             active_plan_path=str(store.plan_path),
             next_mode_hint="" if is_fast else "assign-chooser",
         )
-        return {"ok": True, "plan_path": str(store.plan_path), "plan": plan}
+        return {
+            "ok": True,
+            "plan_path": str(store.plan_path),
+            "complexity_score": plan.get("complexity_score"),
+            "complexity_tier": plan.get("complexity_tier"),
+            "phase_count": len(plan.get("phases") or []),
+            "plan": plan,
+        }
 
     if name == "fleet_get_plan":
         store = PlanStore(_default_ws(args))
@@ -876,10 +1006,14 @@ def handle_tool_call(
         items = [c for c in plan.get("checklist", []) if (c.get("id") in want_checks if want_checks else True)]
         ag_bridge = AntigravityBridge()
         ag_bridge_ready = bool(sdk_status().get("available"))
-        for item in items:
+        results_lock = threading.Lock()
+
+        def _run_check(item: dict[str, Any]) -> dict[str, Any]:
             cmd = str(item.get("verify_cmd") or "").strip()
             eps = [str(e).strip() for e in (item.get("assigned_endpoints") or []) if str(e).strip()]
             ep_label = ",".join(eps) if eps else "local"
+            started_at = round(time.time(), 3)
+            t0 = time.monotonic()
             if not cmd:
                 if ep_label == "agy-cli" and ag_bridge_ready:
                     review_res = ag_bridge.review_check(
@@ -890,6 +1024,7 @@ def handle_tool_call(
                     )
                     ev = str(review_res.get("evidence") or "reviewed via agy-cli")[:600]
                     st = str(review_res.get("status") or "manual_review")
+                    elapsed = round(time.monotonic() - t0, 2)
                     store.update_checklist_item(item["id"], st, ev)
                     record_outcome(
                         phase="analyze",
@@ -898,14 +1033,12 @@ def handle_tool_call(
                         endpoint=ep_label,
                         model=ep_label,
                         status=st,
-                        elapsed_s=float(review_res.get("elapsed_s") or 0.0),
+                        elapsed_s=elapsed,
                         attempts=1,
                         error=ev[:300] if st != "passed" else "",
                     )
-                    results.append({"id": item["id"], "description": item["description"], "status": st, "verification_type": "agy-cli", "endpoint": ep_label, "evidence": ev})
-                else:
-                    results.append({"id": item["id"], "description": item["description"], "status": "manual_review", "verification_type": "manual_review", "endpoint": ep_label, "evidence": "No shell verify_cmd provided (manual review required)."})
-                continue
+                    return {"id": item["id"], "description": item["description"], "status": st, "verification_type": "agy-cli", "endpoint": ep_label, "started_at": started_at, "finished_at": round(time.time(), 3), "elapsed_s": elapsed, "evidence": ev}
+                return {"id": item["id"], "description": item["description"], "status": "manual_review", "verification_type": "manual_review", "endpoint": ep_label, "started_at": started_at, "finished_at": round(time.time(), 3), "elapsed_s": 0.0, "evidence": "No shell verify_cmd provided (manual review required)."}
             try:
                 env = dict(os.environ)
                 env["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -915,6 +1048,7 @@ def handle_tool_call(
             except Exception as exc:
                 st = "failed"
                 out = str(exc)
+            elapsed = round(time.monotonic() - t0, 2)
             store.update_checklist_item(item["id"], st, out)
             record_outcome(
                 phase="analyze",
@@ -923,11 +1057,69 @@ def handle_tool_call(
                 endpoint=ep_label,
                 model=ep_label,
                 status=st,
-                elapsed_s=0.0,
+                elapsed_s=elapsed,
                 attempts=1,
                 error=out[:300] if st != "passed" else "",
             )
-            results.append({"id": item["id"], "description": item["description"], "status": st, "endpoint": ep_label, "evidence": out})
+            return {"id": item["id"], "description": item["description"], "status": st, "endpoint": ep_label, "started_at": started_at, "finished_at": round(time.time(), 3), "elapsed_s": elapsed, "evidence": out}
+
+        if items:
+            with ThreadPoolExecutor(max_workers=min(8, len(items))) as pool:
+                for r in pool.map(_run_check, items):
+                    with results_lock:
+                        results.append(r)
+
+        # Auto-promote linked tasks to `passed` when ALL checklist items linked to them are verified.
+        # Keeps CurrentStatusWindow and .fleet/STATUS.md consistent even if a task was built outside
+        # fleet_execute_batch or already existed before verification.
+        refreshed_plan = store.load_plan()
+        checks_by_task: dict[str, list[dict[str, Any]]] = {}
+        for c in refreshed_plan.get("checklist", []):
+            tid = str(c.get("task_id") or "").strip()
+            if tid:
+                checks_by_task.setdefault(tid, []).append(c)
+        for t in refreshed_plan.get("tasks", []):
+            tid = str(t.get("id") or "").strip()
+            linked = checks_by_task.get(tid) or []
+            if not linked:
+                continue
+            cur_st = str(t.get("status") or "pending").lower()
+            if cur_st != "passed" and all(str(c.get("status") or "").lower() == "passed" for c in linked):
+                existing_worker = str(t.get("last_worker") or "").strip()
+                if not existing_worker:
+                    eps = [str(e).strip() for e in (t.get("assigned_endpoints") or []) if str(e).strip()]
+                    existing_worker = eps[0] if eps else "verified"
+                try:
+                    store.update_task(
+                        tid,
+                        status="passed",
+                        last_worker=existing_worker,
+                        last_error="",
+                        attempts=max(1, int(t.get("attempts") or 0)),
+                    )
+                except Exception:
+                    pass
+
+        # Refresh phase gate statuses from live checklist & task results
+        latest = store.load_plan()
+        if latest.get("phases"):
+            gates = compute_phase_gate_status(latest)
+            changed_g = False
+            for p in latest["phases"]:
+                pid = str(p.get("id") or "")
+                new_g = gates.get(pid, "pending")
+                if p.get("gate_status") != new_g:
+                    p["gate_status"] = new_g
+                    changed_g = True
+            if changed_g:
+                try:
+                    from orchestrator.state import atomic_write_json
+                    latest["updated_at"] = time.time()
+                    atomic_write_json(store.plan_path, latest)
+                    store._sync_status_md(latest)
+                except Exception:
+                    pass
+
         all_ok = all(r["status"] in ("passed", "manual_review") for r in results)
         try:
             store.save_checklist_assignments({}, selected_check_ids=[])

@@ -648,6 +648,92 @@ class FleetV2Tests(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_compute_task_waves_diamond_dag_and_cycles(self):
+        from mcp_server.planner import compute_task_waves
+
+        tasks = [
+            {"id": "t1", "depends_on": []},
+            {"id": "t2", "depends_on": ["t1"]},
+            {"id": "t3", "depends_on": ["t1"]},
+            {"id": "t4", "depends_on": ["t2", "t3"]},
+        ]
+        info = compute_task_waves(tasks)
+        self.assertEqual(info["waves"], {"t1": 1, "t2": 2, "t3": 2, "t4": 3})
+        self.assertEqual(info["unlocks"]["t1"], ["t2", "t3"])
+        self.assertEqual(info["unlocks"]["t2"], ["t4"])
+        self.assertEqual(info["max_wave"], 3)
+        self.assertEqual(info["cycles"], [])
+
+        cyc = compute_task_waves([
+            {"id": "a", "depends_on": ["b"]},
+            {"id": "b", "depends_on": ["a"]},
+        ])
+        self.assertEqual(sorted(cyc["cycles"]), ["a", "b"])
+
+    def test_score_complexity_tiers_and_auto_phases(self):
+        from mcp_server.planner import compute_phase_gate_status, score_complexity
+
+        simple = score_complexity(
+            [{"id": "t1", "title": "Add helper", "role": "coding", "target_files": ["a.py"], "depends_on": []}],
+            [{"id": "c1", "task_id": "t1"}],
+        )
+        self.assertEqual(simple["tier"], "simple")
+        self.assertEqual(simple["recommended_phases"], 1)
+
+        moderate = score_complexity(
+            [
+                {"id": "t1", "title": "Schema", "role": "coding", "target_files": ["schema.py"], "depends_on": []},
+                {"id": "t2", "title": "Calc", "role": "math", "target_files": ["calc.py"], "depends_on": ["t1"]},
+                {"id": "t3", "title": "IO", "role": "coding", "target_files": ["io_mod.py"], "depends_on": ["t1"]},
+            ],
+            [{"id": "c1", "task_id": "t1"}, {"id": "c2", "task_id": "t2"}, {"id": "c3", "task_id": "t3"}],
+        )
+        self.assertEqual(moderate["tier"], "moderate")
+        self.assertEqual(moderate["recommended_phases"], 2)
+
+        complex_cx = score_complexity(
+            [
+                {"id": "t1", "title": "Auth schema", "role": "coding", "target_files": ["a.py", "b.py"], "depends_on": []},
+                {"id": "t2", "title": "Math", "role": "math", "target_files": ["c.py"], "depends_on": ["t1"]},
+                {"id": "t3", "title": "Blender scene", "role": "graphics", "target_files": ["d.py", "e.py"], "depends_on": ["t1"]},
+                {"id": "t4", "title": "Verify", "role": "analyzer", "target_files": ["f.py"], "depends_on": ["t2", "t3"]},
+            ],
+            [{"id": f"c{i}", "task_id": "t1"} for i in range(1, 7)],
+        )
+        self.assertEqual(complex_cx["tier"], "complex")
+        self.assertGreaterEqual(complex_cx["recommended_phases"], 3)
+
+        # Auto-derive phases when omitted
+        with tempfile.TemporaryDirectory() as ws:
+            ps = PlanStore(ws)
+            plan = ps.save_plan(
+                title="Auto-phase test",
+                summary="No explicit phases passed",
+                tasks=[
+                    {"id": "t1", "target_files": ["base.py"], "depends_on": []},
+                    {"id": "t2", "target_files": ["mid.py"], "depends_on": ["t1"]},
+                    {"id": "t3", "target_files": ["top.py"], "depends_on": ["t2"]},
+                ],
+                checklist=[
+                    {"id": "c1", "task_id": "t1", "description": "check base"},
+                    {"id": "c2", "task_id": "t2", "description": "check mid"},
+                    {"id": "c3", "task_id": "t3", "description": "check top"},
+                ],
+            )
+            self.assertEqual(len(plan["phases"]), 3)
+            self.assertEqual(plan["phases"][0]["unlocks_phase"], "p2")
+            gates0 = compute_phase_gate_status(plan)
+            self.assertEqual(gates0["p1"], "pending")
+            ps.update_checklist_item("c1", "passed", "ok")
+            gates1 = compute_phase_gate_status(ps.load_plan())
+            self.assertEqual(gates1["p1"], "verified")
+            self.assertEqual(gates1["p2"], "pending")
+            ps.update_checklist_item("c2", "failed", "boom")
+            gates2 = compute_phase_gate_status(ps.load_plan())
+            self.assertEqual(gates2["p2"], "failed")
+            md = ps.status_path.read_text(encoding="utf-8")
+            self.assertIn("## Phase Gates", md)
+
 
 if __name__ == "__main__":
     unittest.main()

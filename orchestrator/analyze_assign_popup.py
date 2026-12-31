@@ -53,6 +53,7 @@ class AnalyzeAssignPopup(FramelessMixin, W.QWidget):
         plan_path: str | Path,
         client: FleetClient | None = None,
         endpoints: list[dict[str, str]] | None = None,
+        auto_dispatch: bool = True,
         parent=None,
     ):
         super().__init__(parent)
@@ -60,6 +61,7 @@ class AnalyzeAssignPopup(FramelessMixin, W.QWidget):
         self.ws_dir = self.plan_path.parent.parent
         self.store = PlanStore(self.ws_dir)
         self.client = client or FleetClient()
+        self.auto_dispatch = auto_dispatch
         self.endpoints = endpoints if endpoints is not None else collect_available_endpoints(self.client)
         self._label_lookup = {e["id"]: (e["label"], e["kind"]) for e in self.endpoints}
         self._selected_ep = ""
@@ -287,12 +289,12 @@ class AnalyzeAssignPopup(FramelessMixin, W.QWidget):
 
         has_fix_or_redo = any(acts.get(cid) in ("fix", "redo") for cid in sel)
         if has_fix_or_redo:
-            self.client.store.update(active_mode="execute", next_mode_hint="fix-execute")
+            self.client.store.update(active_mode="execute", next_mode_hint="")
             sync_agent_to_opencode("fleet-execute")
             trig = "fix or redo the failed checks in .fleet/plan.json"
             mode_out = "execute"
         else:
-            self.client.store.update(active_mode="analyze", next_mode_hint="analyze")
+            self.client.store.update(active_mode="analyze", next_mode_hint="")
             sync_agent_to_opencode("fleet-analyze")
             trig = "verify"
             mode_out = "analyze"
@@ -300,5 +302,26 @@ class AnalyzeAssignPopup(FramelessMixin, W.QWidget):
             W.QApplication.clipboard().setText(trig)
         except Exception:
             pass
+        if self.auto_dispatch:
+            import threading
+            from mcp_server.executor import FleetExecutor
+            from mcp_server.server import handle_tool_call
+
+            ws_str = str(self.ws_dir)
+            cli = self.client
+            sel_checks = list(sel)
+            redo_copy = list(redo_tasks)
+
+            def _bg_analyze() -> None:
+                try:
+                    ex = FleetExecutor(cli)
+                    if mode_out == "execute" and redo_copy:
+                        handle_tool_call("fleet_execute_batch", {"workspace_dir": ws_str, "task_ids": redo_copy, "max_retries": 2}, cli, ex)
+                    else:
+                        handle_tool_call("fleet_verify_checklist", {"workspace_dir": ws_str, "check_ids": sel_checks}, cli, ex)
+                except Exception:
+                    pass
+
+            threading.Thread(target=_bg_analyze, daemon=True).start()
         self.action_dispatched.emit(mode_out, redo_tasks or sel)
         self.close()
