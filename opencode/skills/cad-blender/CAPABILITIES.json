@@ -1,0 +1,43 @@
+{
+  "skill": "cad-blender",
+  "title": "Parametric CAD (FreeCAD / CadQuery / build123d) & Blender 3D",
+  "supported_actions": [
+    "mechanical_envelope_and_tolerance_spec",
+    "parametric_freecad_python_scripts",
+    "cadquery_and_build123d_part_scripts",
+    "explicit_csg_boolean_and_recompute",
+    "headless_geometry_and_manifold_checks",
+    "step_and_stl_export",
+    "blender_bpy_modifier_and_geonodes_scripts",
+    "headless_blender_python_verification",
+    "live_blender_and_freecad_mcp_scene_apply",
+    "multi_angle_render_verification"
+  ],
+  "unsupported_actions": [
+    "physical_3d_printing_or_cnc_machining",
+    "physical_caliper_fit_measurement",
+    "certified_structural_fea_signoff",
+    "hand_typed_raw_binary_fcstd_or_blend"
+  ],
+  "preferred_builder_pattern": "scripts/cad_<part>.py",
+  "required_tools": ["python3"],
+  "optional_tools": ["freecadcmd", "blender"],
+  "required_mcp_for_gui": "cad",
+  "max_target_files_per_task": 2,
+  "max_direct_http_context_chars": 12000,
+  "recommended_endpoints": {
+    "multi_part_assembly_or_mcp_apply": "agentic_cli",
+    "single_part_parametric_script": "direct_http",
+    "geometry_verification": "direct_http"
+  },
+  "anti_patterns": [
+    {
+      "pattern": "raw_binary_cad_target_without_script",
+      "reason": "Always generate .FCStd/.STEP/.STL/.blend via deterministic parametric Python scripts."
+    },
+    {
+      "pattern": "concurrent_gui_scene_mutation",
+      "reason": "Never mutate the same Blender/FreeCAD viewport from parallel tasks."
+    }
+  ]
+}

@@ -310,6 +310,8 @@ class NodeController:
         self.dry_run_systemctl = dry_run_systemctl
         self.metrics = SystemMetricsCollector()
         self._lock = threading.RLock()
+        self._ollama_op_lock = threading.RLock()
+        self._peers_lock = threading.Lock()
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
         saved = load_json_safe(self.node_state_path)
@@ -318,7 +320,24 @@ class NodeController:
         self._peers_cache: tuple[float, list[dict[str, Any]]] = (0.0, [])
         self._orchestrators: dict[str, dict[str, Any]] = {}
 
+    _CLAIM_TTL_S = 1800.0  # 30 minutes
+
+    def _prune_expired_claim(self) -> None:
+        with self._lock:
+            claim = self.active_claim
+            if not isinstance(claim, dict):
+                return
+            since = claim.get("since")
+            if isinstance(since, (int, float)) and (time.time() - float(since)) > self._CLAIM_TTL_S:
+                self.active_claim = None
+                try:
+                    self._persist_local()
+                except Exception:
+                    pass
+
     def record_orchestrator(self, ip: str, name: str = "", action: str = "poll") -> None:
+        if str(name or "").strip() == "peer-probe":
+            return
         clean_ip = str(ip or "").strip()
         is_loopback = not clean_ip or clean_ip in ("127.0.0.1", "::1", "localhost") or clean_ip.startswith("::ffff:127.")
         # Ignore routine loopback status polls from the local node widget itself,
@@ -367,6 +386,7 @@ class NodeController:
                 self._orchestrators.pop(k, None)
 
     def connected_orchestrators(self) -> list[dict[str, Any]]:
+        self._prune_expired_claim()
         now = time.time()
         claim = self.active_claim or {}
         claim_ip = str(claim.get("ip") or "").strip()
@@ -493,29 +513,36 @@ class NodeController:
             return True, f"dry-run {action}"
         if IS_WINDOWS:
             return False, "systemd not available on Windows"
-        rc, out, err = _run_cmd(["sudo", "-n", "/usr/bin/systemctl", action, "ollama.service"], timeout=30.0)
+        systemctl_bin = shutil.which("systemctl") or "/usr/bin/systemctl"
+        rc, out, err = _run_cmd(["sudo", "-n", systemctl_bin, action, "ollama.service"], timeout=30.0)
         if rc == 0:
             return True, out or f"{action} ok"
         return False, err or out or f"systemctl {action} failed"
 
     def unload_model(self, model: str) -> tuple[bool, str]:
-        return self._ollama_post("/api/generate", {"model": model, "prompt": "", "keep_alive": 0, "stream": False}, timeout=30.0)
+        with self._ollama_op_lock:
+            return self._ollama_post("/api/generate", {"model": model, "prompt": "", "keep_alive": 0, "stream": False}, timeout=30.0)
 
     def load_model(self, model: str) -> tuple[bool, str]:
         model = model.strip()
         if not model:
             return False, "Model name is required"
-        _, loaded = self.ollama_models()
-        for existing in loaded:
-            if existing != model:
-                self.unload_model(existing)
-        return self._ollama_post(
-            "/api/generate",
-            {"model": model, "prompt": "", "keep_alive": "15m", "stream": False},
-            timeout=120.0,
-        )
+        with self._ollama_op_lock:
+            _, loaded = self.ollama_models()
+            for existing in loaded:
+                if existing != model:
+                    self._ollama_post("/api/generate", {"model": existing, "prompt": "", "keep_alive": 0, "stream": False}, timeout=30.0)
+            return self._ollama_post(
+                "/api/generate",
+                {"model": model, "prompt": "", "keep_alive": "15m", "stream": False},
+                timeout=120.0,
+            )
 
     def start_ollama(self, model: str | None = None) -> dict[str, Any]:
+        with self._ollama_op_lock:
+            return self._start_ollama_locked(model)
+
+    def _start_ollama_locked(self, model: str | None = None) -> dict[str, Any]:
         # Already reachable? Nothing to start!
         if self._ollama_get("/api/tags", timeout=1.0) is not None:
             ok, msg = True, "already running"
@@ -531,6 +558,7 @@ class NodeController:
             if (not ok or (not self.dry_run_systemctl and self._ollama_get("/api/tags", timeout=1.0) is None)) and not self.dry_run_systemctl:
                 ollama_bin = _find_ollama_bin()
                 if ollama_bin:
+                    log_fh = None
                     try:
                         log_dir = Path.home() / ".cache"
                         log_dir.mkdir(parents=True, exist_ok=True)
@@ -551,6 +579,8 @@ class NodeController:
                         else:
                             popen_kw["start_new_session"] = True
                         subprocess.Popen([ollama_bin, "serve"], **popen_kw)
+                        log_fh.close()
+                        log_fh = None
                         for _ in range(15):
                             if self._ollama_get("/api/tags", timeout=1.0) is not None:
                                 ok, msg = True, "started ollama serve"
@@ -560,6 +590,12 @@ class NodeController:
                             ok, msg = False, "ollama serve launched but did not respond on :11434"
                     except Exception as exc:
                         ok, msg = False, f"Failed to launch ollama serve: {exc}"
+                    finally:
+                        if log_fh is not None:
+                            try:
+                                log_fh.close()
+                            except Exception:
+                                pass
         if not ok:
             return {"ok": False, "error": msg}
         load_msg = ""
@@ -571,9 +607,13 @@ class NodeController:
         return {"ok": True, "message": f"Ollama started ({msg}){load_msg}"}
 
     def stop_ollama(self) -> dict[str, Any]:
+        with self._ollama_op_lock:
+            return self._stop_ollama_locked()
+
+    def _stop_ollama_locked(self) -> dict[str, Any]:
         _, loaded = self.ollama_models()
         for m in loaded:
-            self.unload_model(m)
+            self._ollama_post("/api/generate", {"model": m, "prompt": "", "keep_alive": 0, "stream": False}, timeout=30.0)
         ok, msg = self._systemctl("stop")
         if not self.dry_run_systemctl:
             if IS_WINDOWS:
@@ -596,10 +636,12 @@ class NodeController:
         return {"ok": True, "message": "Ollama stopped"}
 
     def probe_peers(self, max_age_s: float = 8.0) -> list[dict[str, Any]]:
+        self._prune_expired_claim()
         now = time.monotonic()
-        cached_at, cached = self._peers_cache
-        if cached and (now - cached_at) < max_age_s:
-            return cached
+        with self._peers_lock:
+            cached_at, cached = self._peers_cache
+            if cached and (now - cached_at) < max_age_s:
+                return list(cached)
         cfg = load_fleet_config(self.fleet_config_path)
         nodes = cfg.get("nodes", [])
 
@@ -619,7 +661,7 @@ class NodeController:
             }
             if nid == self.node_id:
                 svc = self.ollama_service_state()
-                _, loaded = self.ollama_models()
+                _, loaded = self.ollama_models() if svc == "active" else ([], [])
                 entry.update({
                     "online": True,
                     "ollama_status": svc,
@@ -630,8 +672,10 @@ class NodeController:
                 return entry
             if not ip:
                 return entry
-            headers = {"Authorization": f"Bearer {self.token}"} if self.token else {}
-            req = urllib.request.Request(f"http://{ip}:{port}/v1/status", headers=headers, method="GET")
+            headers = {"X-Fleet-Orchestrator": "peer-probe"}
+            if self.token:
+                headers["Authorization"] = f"Bearer {self.token}"
+            req = urllib.request.Request(f"http://{ip}:{port}/v1/status?peers=0", headers=headers, method="GET")
             try:
                 with self._opener.open(req, timeout=1.5) as resp:
                     data = json.loads(resp.read().decode("utf-8", errors="replace"))
@@ -644,7 +688,8 @@ class NodeController:
                 })
             except Exception:
                 # Fallback: ICMP ping check so devices without node_agent still show online/offline
-                rc, _, _ = _run_cmd(["ping", "-n", "-c", "1", "-W", "1", ip], timeout=1.5)
+                ping_cmd = ["ping", "-n", "1", "-w", "1000", ip] if IS_WINDOWS else ["ping", "-n", "-c", "1", "-W", "1", ip]
+                rc, _, _ = _run_cmd(ping_cmd, timeout=1.5)
                 entry["online"] = rc == 0
             return entry
 
@@ -652,12 +697,30 @@ class NodeController:
             return []
         with ThreadPoolExecutor(max_workers=min(8, len(nodes))) as pool:
             peers = list(pool.map(_check, nodes))
-        self._peers_cache = (now, peers)
-        return peers
+        with self._peers_lock:
+            self._peers_cache = (now, peers)
+        return list(peers)
 
     def status_snapshot(self, include_peers: bool = True) -> dict[str, Any]:
-        svc = self.ollama_service_state()
-        installed, loaded = self.ollama_models() if svc == "active" else ([], [])
+        self._prune_expired_claim()
+        # Avoid calling /api/tags twice: fetch once and derive service_state from it
+        if self.dry_run_systemctl:
+            svc = "active"
+            installed, loaded = self.ollama_models()
+        else:
+            tags = self._ollama_get("/api/tags", timeout=1.5)
+            if tags is not None:
+                svc = "active"
+                ps = self._ollama_get("/api/ps", timeout=1.5) or {}
+                installed = [m.get("name", "") for m in tags.get("models", []) if m.get("name")]
+                loaded = [m.get("name", "") for m in ps.get("models", []) if m.get("name")]
+            else:
+                installed, loaded = [], []
+                if IS_WINDOWS:
+                    svc = "inactive"
+                else:
+                    rc, out, _ = _run_cmd(["systemctl", "is-active", "ollama.service"], timeout=2.5)
+                    svc = out if out in ("active", "activating", "deactivating", "failed") else ("inactive" if rc != 0 else "unknown")
         return {
             "node_id": self.node_id,
             "node_name": self.node_name,
@@ -679,6 +742,8 @@ class NodeController:
 
 def make_handler(ctrl: NodeController):
     class NodeHandler(BaseHTTPRequestHandler):
+        timeout = 15
+
         def log_message(self, fmt: str, *args: Any) -> None:
             return
 
@@ -689,12 +754,31 @@ def make_handler(ctrl: NodeController):
             return ip in ("127.0.0.1", "::1")
 
         def _authorized(self) -> bool:
-            if not ctrl.token:
-                return True
             if self._is_loopback():
                 return True
+            # Fail closed for remote callers when no shared token is configured.
+            if not ctrl.token:
+                return False
             auth = self.headers.get("Authorization", "")
             return hmac.compare_digest(auth, f"Bearer {ctrl.token}")
+
+        def _loopback_csrf_ok(self) -> bool:
+            if not self._is_loopback():
+                return True
+            origin = (self.headers.get("Origin") or "").strip().lower()
+            if origin and not (
+                origin.startswith("http://127.0.0.1")
+                or origin.startswith("http://localhost")
+                or origin.startswith("http://[::1]")
+            ):
+                return False
+            ctype = (self.headers.get("Content-Type") or "").strip().lower()
+            has_ctrl_hdr = self.headers.get("X-Fleet-Control", "") == "1"
+            if origin and not has_ctrl_hdr and "application/json" not in ctype:
+                return False
+            if ctype and "application/json" not in ctype and not has_ctrl_hdr:
+                return False
+            return True
 
         def _send_json(self, code: int, payload: dict[str, Any]) -> None:
             body = json.dumps(payload).encode("utf-8")
@@ -741,6 +825,9 @@ def make_handler(ctrl: NodeController):
             if not self._authorized():
                 self._send_json(401, {"ok": False, "error": "Unauthorized"})
                 return
+            if not self._loopback_csrf_ok():
+                self._send_json(403, {"ok": False, "error": "Cross-origin or non-JSON loopback POST rejected"})
+                return
             try:
                 body = self._read_json()
             except Exception:
@@ -757,13 +844,17 @@ def make_handler(ctrl: NodeController):
 
             if path == "/v1/claim":
                 peer_ip = self.client_address[0] if self.client_address else ""
+                if peer_ip.startswith("::ffff:"):
+                    peer_ip = peer_ip.split("::ffff:", 1)[1]
                 orch_name = self.headers.get("X-Fleet-Orchestrator", "") or str(body.get("user", "orchestrator"))
                 ctrl.record_orchestrator(peer_ip, orch_name, action="claim")
-                res = ctrl.claim(str(body.get("user", "orchestrator")), str(body.get("task", "")), str(body.get("ip") or peer_ip))
+                res = ctrl.claim(str(body.get("user", "orchestrator")), str(body.get("task", "")), peer_ip)
                 self._send_json(200 if res["ok"] else 403, res)
                 return
 
             if path == "/v1/release":
+                if not self._require_orch_enabled():
+                    return
                 peer_ip = self.client_address[0] if self.client_address else ""
                 ctrl.record_orchestrator(peer_ip, self.headers.get("X-Fleet-Orchestrator", ""), action="release")
                 self._send_json(200, ctrl.release())
@@ -841,10 +932,14 @@ def main() -> int:
         token=token,
         dry_run_systemctl=args.dry_run,
     )
-    servers = [ThreadingHTTPServer((args.bind, args.port), make_handler(ctrl))]
+    class _FleetHTTPServer(ThreadingHTTPServer):
+        daemon_threads = True
+        allow_reuse_address = True
+
+    servers = [_FleetHTTPServer((args.bind, args.port), make_handler(ctrl))]
     if args.bind not in ("127.0.0.1", "0.0.0.0", "::1"):
         # Also listen on loopback so the local node widget can toggle /v1/control safely
-        loopback_srv = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(ctrl))
+        loopback_srv = _FleetHTTPServer(("127.0.0.1", args.port), make_handler(ctrl))
         servers.append(loopback_srv)
         threading.Thread(target=loopback_srv.serve_forever, daemon=True).start()
         print(f"[fleet-node-agent] {args.node_name} ({args.node_id}) also listening on http://127.0.0.1:{args.port}", flush=True)

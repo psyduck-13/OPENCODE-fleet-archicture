@@ -14,29 +14,45 @@ const ORCH_BIN = GLib.build_filenamev([GLib.get_home_dir(), '.local', 'bin', 'fl
 const NODE_BIN = GLib.build_filenamev([GLib.get_home_dir(), '.local', 'bin', 'node-setup']);
 
 function sendFleetCmd(cmd, autoStart = false) {
+    const startFallback = () => {
+        if (!autoStart)
+            return;
+        try {
+            const pendingPath = GLib.build_filenamev([GLib.get_home_dir(), '.cache', 'fleet-control.pending']);
+            GLib.file_set_contents(pendingPath, `${cmd}\n`);
+        } catch (_w) {}
+        const bin = GLib.file_test(ORCH_BIN, GLib.FileTest.IS_EXECUTABLE)
+            ? ORCH_BIN
+            : (GLib.file_test(NODE_BIN, GLib.FileTest.IS_EXECUTABLE) ? NODE_BIN : null);
+        if (bin) {
+            GLib.spawn_command_line_async(`${GLib.shell_quote(bin)} --no-pill`);
+        }
+    };
+
     try {
         const client = new Gio.SocketClient();
         const addr = Gio.UnixSocketAddress.new(SOCK_PATH);
-        const conn = client.connect(addr, null);
-        const out = conn.get_output_stream();
-        const bytes = new TextEncoder().encode(`${cmd}\n`);
-        out.write_all(bytes, null);
-        out.flush(null);
-        conn.close(null);
+        client.connect_async(addr, null, (_client, res) => {
+            try {
+                const conn = client.connect_finish(res);
+                const out = conn.get_output_stream();
+                const bytes = new TextEncoder().encode(`${cmd}\n`);
+                out.write_all_async(bytes, GLib.PRIORITY_DEFAULT, null, (_out, wres) => {
+                    try {
+                        out.write_all_finish(wres);
+                    } catch (_we) {
+                        startFallback();
+                    } finally {
+                        try { conn.close(null); } catch (_ce) {}
+                    }
+                });
+            } catch (_ce) {
+                startFallback();
+            }
+        });
         return true;
     } catch (_e) {
-        if (autoStart) {
-            try {
-                const pendingPath = GLib.build_filenamev([GLib.get_home_dir(), '.cache', 'fleet-control.pending']);
-                GLib.file_set_contents(pendingPath, `${cmd}\n`);
-            } catch (_w) {}
-            const bin = GLib.file_test(ORCH_BIN, GLib.FileTest.IS_EXECUTABLE)
-                ? ORCH_BIN
-                : (GLib.file_test(NODE_BIN, GLib.FileTest.IS_EXECUTABLE) ? NODE_BIN : null);
-            if (bin) {
-                GLib.spawn_command_line_async(`${bin} --no-pill`);
-            }
-        }
+        startFallback();
         return false;
     }
 }
@@ -66,9 +82,8 @@ class FleetControlIndicator extends PanelMenu.Button {
 
         this._addItem('1. Open Config', 'open_config', true);
         this._addItem('2. Plan', 'open_plan', true);
-        this._addItem('3. Assignment', 'open_assignment', true);
+        this._addItem('3. Pipeline Board', 'open_pipeline_board', true);
         this._addItem('4. Graph View', 'open_graph', true);
-        this._addItem('5. Status', 'open_status', true);
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
 
         this._addItem('Refresh All', 'refresh_all', false);
@@ -76,12 +91,6 @@ class FleetControlIndicator extends PanelMenu.Button {
         this._addItem('Hide All', 'hide_all', false);
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
         this._addItem('Quit Fleet-Control', 'quit', false);
-    }
-
-    _addHeader(text) {
-        const hdr = new PopupMenu.PopupMenuItem(text, {reactive: false, can_focus: false});
-        hdr.label.style_class = 'popup-subtitle-menu-item';
-        this.menu.addMenuItem(hdr);
     }
 
     _addItem(title, cmd, autoStart) {

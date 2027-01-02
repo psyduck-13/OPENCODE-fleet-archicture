@@ -144,7 +144,7 @@ User=${USER_NAME}
 Environment="HOME=${HOME}"
 Environment="FLEET_NODE_PORT=${AGENT_PORT}"
 WorkingDirectory=${REPO_ROOT}
-ExecStart=/usr/bin/python3 ${REPO_ROOT}/node/node_agent.py --node-id ${NODE_ID} --node-name "${NODE_NAME}" --bind ${NODE_IP} --port ${AGENT_PORT}
+ExecStart=/usr/bin/python3 "${REPO_ROOT}/node/node_agent.py" --node-id "${NODE_ID}" --node-name "${NODE_NAME}" --bind "${NODE_IP}" --port "${AGENT_PORT}"
 Restart=always
 RestartSec=3
 
@@ -185,7 +185,7 @@ After=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=${REPO_ROOT}
-ExecStart=/usr/bin/python3 ${REPO_ROOT}/node/node_agent.py --node-id ${NODE_ID} --node-name ${NODE_NAME} --bind ${NODE_IP} --port ${AGENT_PORT}
+ExecStart=/usr/bin/python3 "${REPO_ROOT}/node/node_agent.py" --node-id "${NODE_ID}" --node-name "${NODE_NAME}" --bind "${NODE_IP}" --port "${AGENT_PORT}"
 Restart=always
 RestartSec=3
 
@@ -251,9 +251,13 @@ fi
 
 if [[ "$PULL_MODELS" -eq 1 ]]; then
   echo "[6/6] Pulling default Ollama models..."
+  PULL_HOST="127.0.0.1:${OLLAMA_PORT}"
+  if [[ -n "$NODE_IP" && "$NODE_IP" != "0.0.0.0" ]]; then
+    PULL_HOST="${NODE_IP}:${OLLAMA_PORT}"
+  fi
   for m in "${MODELS[@]}"; do
     echo "  -> ollama pull $m"
-    ollama pull "$m"
+    OLLAMA_HOST="$PULL_HOST" ollama pull "$m"
   done
 else
   echo "[6/6] Skipping model pulls (pass --pull-models to download the 5 default models)."

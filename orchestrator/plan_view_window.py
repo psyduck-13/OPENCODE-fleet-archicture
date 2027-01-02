@@ -69,12 +69,21 @@ class PlanViewWindow(FramelessMixin, W.QWidget):
 
         self.refresh()
 
-    def refresh(self) -> None:
-        while self._list.count():
-            item = self._list.takeAt(0)
+    @staticmethod
+    def _clear_layout(lay: W.QLayout) -> None:
+        while lay.count():
+            item = lay.takeAt(0)
             w = item.widget()
             if w is not None:
                 w.deleteLater()
+            else:
+                sub = item.layout()
+                if sub is not None:
+                    PlanViewWindow._clear_layout(sub)
+                    sub.deleteLater()
+
+    def refresh(self) -> None:
+        self._clear_layout(self._list)
 
         p_str = self._explicit_plan or str(self.store.read().get("active_plan_path") or "").strip()
         if not p_str or not Path(p_str).is_file():

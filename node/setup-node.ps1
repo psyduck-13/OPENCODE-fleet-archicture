@@ -15,6 +15,7 @@ param(
     [string]$Ip = "",
     [int]$AgentPort = 9100,
     [int]$OllamaPort = 11434,
+    [string]$AllowedSubnet = "10.206.180.0/24",
     [string]$Token = ""
 )
 
@@ -46,14 +47,15 @@ if (-not $OllamaCmd) {
 
 Write-Host "[2/5] Setting user environment variables for Ollama..." -ForegroundColor Yellow
 [Environment]::SetEnvironmentVariable("OLLAMA_HOST", "${Ip}:${OllamaPort}", "User")
-[Environment]::SetEnvironmentVariable("OLLAMA_ORIGINS", "*", "User")
 [Environment]::SetEnvironmentVariable("OLLAMA_KEEP_ALIVE", "15m", "User")
 $env:OLLAMA_HOST = "${Ip}:${OllamaPort}"
 
-Write-Host "[3/5] Opening Windows Firewall rules (ports $AgentPort & $OllamaPort)..." -ForegroundColor Yellow
+Write-Host "[3/5] Opening Windows Firewall rules (Private profile, $AllowedSubnet, ports $AgentPort & $OllamaPort)..." -ForegroundColor Yellow
 try {
-    New-NetFirewallRule -DisplayName "Fleet v2 Node Agent ($AgentPort)" -Direction Inbound -Action Allow -Protocol TCP -LocalPort $AgentPort -ErrorAction SilentlyContinue | Out-Null
-    New-NetFirewallRule -DisplayName "Fleet v2 Ollama ($OllamaPort)" -Direction Inbound -Action Allow -Protocol TCP -LocalPort $OllamaPort -ErrorAction SilentlyContinue | Out-Null
+    $fwArgs = @{ Direction = "Inbound"; Action = "Allow"; Protocol = "TCP"; Profile = "Private"; ErrorAction = "SilentlyContinue" }
+    if ($AllowedSubnet) { $fwArgs["RemoteAddress"] = $AllowedSubnet }
+    New-NetFirewallRule -DisplayName "Fleet v2 Node Agent ($AgentPort)" -LocalPort $AgentPort @fwArgs | Out-Null
+    New-NetFirewallRule -DisplayName "Fleet v2 Ollama ($OllamaPort)" -LocalPort $OllamaPort @fwArgs | Out-Null
 } catch {
     Write-Warning "Could not add firewall rules automatically (re-run PowerShell as Administrator if remote probes fail)."
 }
@@ -70,7 +72,8 @@ if (-not $Token) {
 }
 if ($Token) {
     Set-Content -Path $TokenPath -Value $Token.Trim() -NoNewline -Encoding ASCII
-    Write-Host "  Saved token to $TokenPath"
+    icacls $TokenPath /inheritance:r /grant:r "${env:USERNAME}:(R,W)" | Out-Null
+    Write-Host "  Saved token to $TokenPath (restricted ACL)"
 }
 
 Write-Host "[5/5] Setting up Python venv (PySide6) & launchers..." -ForegroundColor Yellow

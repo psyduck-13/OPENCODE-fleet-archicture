@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import json
 import os
 from pathlib import Path
 import shutil
@@ -161,7 +162,17 @@ def sdk_status() -> dict[str, Any]:
     }
 
 
-def _run_agy_cli(agy_bin: str, prompt: str, system_instructions: str, timeout_s: float) -> str:
+def _run_agy_cli(
+    agy_bin: str,
+    prompt: str,
+    system_instructions: str,
+    timeout_s: float,
+    workspace: Path | None = None,
+    task_id: str = "",
+    abort_evt: Any = None,
+) -> str:
+    from mcp_server.verify_report import append_thinking
+
     full_prompt = f"{system_instructions}\n\n{prompt}"
     t_sec = max(10, int(timeout_s))
     cmd = [
@@ -169,7 +180,7 @@ def _run_agy_cli(agy_bin: str, prompt: str, system_instructions: str, timeout_s:
         "-p",
         full_prompt,
         "--output-format",
-        "text",
+        "stream-json",
         "--disable-slash-commands",
         "--print-timeout",
         f"{t_sec}s",
@@ -190,17 +201,122 @@ def _run_agy_cli(agy_bin: str, prompt: str, system_instructions: str, timeout_s:
             effort = str((FleetStateStore().read().get("selected_efforts") or {}).get("antigravity") or "").strip().lower()
         except Exception:
             effort = ""
-    if effort in ("low", "medium", "high", "xhigh", "max"):
+    # Sanitize effort against model capabilities (strips --effort for fixed-tier models and clamps 'max' -> 'xhigh')
+    from orchestrator.state import sanitize_effort_for_model
+
+    effort = sanitize_effort_for_model("antigravity", model, effort)
+    if effort:
         cmd.extend(["--effort", effort])
-    proc = subprocess.run(
+
+    if workspace and task_id:
+        append_thinking(
+            workspace,
+            task_id,
+            f"[Antigravity / {model or 'default'} ({effort or 'default'})] Streaming live...\n",
+        )
+
+    from mcp_server.executor import _record_node_tok_s
+    from mcp_server.verify_report import stream_subprocess_lines
+
+    proc = subprocess.Popen(
         cmd,
         stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        timeout=t_sec + 15,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=False,
     )
-    stdout = (proc.stdout or "").strip()
-    stderr = (proc.stderr or "").strip()
+    text_chunks: list[str] = []
+    final_res_box = {"val": ""}
+    t_agy0 = time.monotonic()
+    agy_stat = {"chars": 0, "last_ts": t_agy0}
+
+    def _bump_agy_toks(s: str) -> None:
+        if not s:
+            return
+        agy_stat["chars"] += len(s)
+        now_m = time.monotonic()
+        if agy_stat["chars"] > 0 and (now_m - agy_stat["last_ts"]) >= 1.2:
+            _record_node_tok_s("antigravity", model or "agy-cli", max(1, agy_stat["chars"] // 4), max(0.05, now_m - t_agy0))
+            agy_stat["last_ts"] = now_m
+
+    def _on_agy_line(raw_line: str) -> None:
+        ln = raw_line.strip()
+        if not ln:
+            return
+        try:
+            ev = json.loads(ln)
+        except Exception:
+            text_chunks.append(raw_line)
+            _bump_agy_toks(raw_line)
+            if workspace and task_id and not ln.startswith("===FILE:") and not ln.startswith("===END_FILE==="):
+                append_thinking(workspace, task_id, raw_line)
+            return
+        if not isinstance(ev, dict):
+            return
+        ev_type = str(ev.get("type") or "").lower()
+        for tk in ("thinking", "thought", "reasoning", "reasoning_content"):
+            tv = ev.get(tk)
+            if isinstance(tv, str) and tv:
+                _bump_agy_toks(tv)
+                if workspace and task_id:
+                    append_thinking(workspace, task_id, tv)
+        msg_obj = ev.get("message") if isinstance(ev.get("message"), dict) else {}
+        content_items = msg_obj.get("content") if isinstance(msg_obj.get("content"), list) else []
+        for item in content_items:
+            if not isinstance(item, dict):
+                continue
+            itype = str(item.get("type") or "").lower()
+            if itype in ("thinking", "thought", "reasoning"):
+                txt = str(item.get("thinking") or item.get("text") or "")
+                if txt:
+                    _bump_agy_toks(txt)
+                    if workspace and task_id:
+                        append_thinking(workspace, task_id, txt + ("\n" if not txt.endswith("\n") else ""))
+            elif itype == "text":
+                txt = str(item.get("text") or "")
+                if txt:
+                    text_chunks.append(txt)
+                    _bump_agy_toks(txt)
+            elif itype == "tool_use" and workspace and task_id:
+                append_thinking(workspace, task_id, f"[tool] {item.get('name', 'tool')}\n")
+        if ev_type in ("thinking", "thought", "reasoning") and ev.get("text"):
+            t_v = str(ev.get("text") or "")
+            _bump_agy_toks(t_v)
+            if workspace and task_id:
+                append_thinking(workspace, task_id, t_v)
+        if ev_type == "result" and isinstance(ev.get("result"), str):
+            final_res_box["val"] = ev["result"]
+            _bump_agy_toks(ev["result"])
+        elif isinstance(ev.get("delta"), dict):
+            d = ev["delta"]
+            dt = str(d.get("thinking") or d.get("reasoning") or "")
+            if dt:
+                _bump_agy_toks(dt)
+                if workspace and task_id:
+                    append_thinking(workspace, task_id, dt)
+            dc = str(d.get("text") or d.get("content") or "")
+            if dc:
+                text_chunks.append(dc)
+                _bump_agy_toks(dc)
+        elif isinstance(ev.get("text"), str) and ev_type not in ("thinking", "thought", "reasoning"):
+            text_chunks.append(ev["text"])
+            _bump_agy_toks(ev["text"])
+
+    _, was_aborted, timed_out = stream_subprocess_lines(
+        proc, timeout_s=float(max(300, t_sec + 15)), idle_timeout_s=90.0, abort_evt=abort_evt, on_line=_on_agy_line
+    )
+    if agy_stat["chars"] > 0:
+        _record_node_tok_s("antigravity", model or "agy-cli", max(1, agy_stat["chars"] // 4), max(0.05, time.monotonic() - t_agy0))
+    if was_aborted:
+        if workspace and task_id:
+            append_thinking(workspace, task_id, "\n[Abort requested by user — terminated agy subprocess]\n")
+        raise RuntimeError("Aborted by user")
+    if timed_out:
+        raise RuntimeError(f"agy timed out after {t_sec}s")
+    err_b = proc.stderr.read() if proc.stderr else b""
+    stderr = (err_b.decode("utf-8", errors="replace") if isinstance(err_b, (bytes, bytearray)) else str(err_b)).strip()
+    proc.wait(timeout=10)
+    stdout = (final_res_box["val"] or "".join(text_chunks)).strip()
     if proc.returncode != 0:
         if _looks_like_quota_error(stderr) or _looks_like_quota_error(stdout):
             _trip_cooldown()
@@ -252,6 +368,7 @@ class AntigravityBridge:
         task_id: str = "escalated-task",
         auto_apply: bool = True,
         timeout_s: float = 180.0,
+        abort_evt: Any = None,
     ) -> dict[str, Any]:
         workspace = Path(workspace_dir).resolve()
         if not workspace.is_dir():
@@ -271,23 +388,72 @@ class AntigravityBridge:
             backend = st["backend"]
             agy_bin = st["agy_cli"]
 
-        blobs = _build_context_blobs(workspace, clean_targets, clean_context)
-        prompt = (
-            f"TASK:\n{instruction}\n\n"
-            f"TARGET FILES TO WRITE: {', '.join(clean_targets)}\n\n"
-            "Format EVERY output file strictly as:\n"
-            "===FILE: relative/path===\n<complete content>\n===END_FILE===\n\n"
-            + ("CONTEXT FILES:\n" + "\n\n".join(blobs) if blobs else "")
-        )
+        from mcp_server.issues import FATAL_TYPES, WORKER_ISSUE_PROMPT_INSTRUCTIONS, parse_issue_block
+
+        if backend == "agy-cli":
+            # Avoid truncating context unnecessarily for agentic CLI — give full blobs when small, file paths when large
+            from mcp_server.executor import assess_context_truncation
+            c_info = assess_context_truncation(workspace, clean_targets, clean_context)
+            if c_info.get("truncated"):
+                ctx_section = (
+                    "CONTEXT FILES (read directly from workspace disk so nothing is truncated):\n"
+                    + "\n".join(f"- {rel}" for rel in list(dict.fromkeys(clean_targets + clean_context)))
+                )
+            else:
+                blobs = _build_context_blobs(workspace, clean_targets, clean_context)
+                ctx_section = ("CONTEXT FILES:\n" + "\n\n".join(blobs)) if blobs else ""
+            prompt = (
+                f"TASK:\n{instruction}\n\n"
+                f"TARGET FILES TO WRITE: {', '.join(clean_targets)}\n\n"
+                "You may either output complete file contents strictly as:\n"
+                "===FILE: relative/path===\n<complete content>\n===END_FILE===\n"
+                "OR write/update the target files directly on disk.\n\n"
+                + WORKER_ISSUE_PROMPT_INSTRUCTIONS + "\n\n"
+                + ctx_section
+            )
+        else:
+            blobs = _build_context_blobs(workspace, clean_targets, clean_context)
+            prompt = (
+                f"TASK:\n{instruction}\n\n"
+                f"TARGET FILES TO WRITE: {', '.join(clean_targets)}\n\n"
+                + WORKER_ISSUE_PROMPT_INSTRUCTIONS + "\n\n"
+                "Format EVERY output file strictly as:\n"
+                "===FILE: relative/path===\n<complete content>\n===END_FILE===\n\n"
+                + ("CONTEXT FILES:\n" + "\n\n".join(blobs) if blobs else "")
+            )
         if last_error:
             prompt += f"\n\nPREVIOUS WORKER FAILURE — FIX THESE ISSUES:\n{last_error[:1600]}"
+
+        import hashlib as _hashlib
+        ws_resolved = workspace.resolve()
+        pre_hashes: dict[str, str | None] = {}
+        pre_bytes: dict[str, bytes | None] = {}
+        for rel in clean_targets:
+            fp = workspace / rel
+            if fp.is_symlink():
+                return {"status": "error", "task_id": task_id, "error": f"Refusing symlink target: {rel}"}
+            if fp.is_file() and fp.resolve().is_relative_to(ws_resolved):
+                raw_b = fp.read_bytes()
+                pre_hashes[rel] = _hashlib.sha256(raw_b).hexdigest()
+                pre_bytes[rel] = raw_b
+            else:
+                pre_hashes[rel] = None
+                pre_bytes[rel] = None
 
         t0 = time.monotonic()
         try:
             if self._runner_fn is not None:
                 raw_text = self._runner_fn(prompt, _SYSTEM_INSTRUCTIONS, timeout_s)
             elif backend == "agy-cli":
-                raw_text = _run_agy_cli(agy_bin, prompt, _SYSTEM_INSTRUCTIONS, timeout_s)
+                raw_text = _run_agy_cli(
+                    agy_bin,
+                    prompt,
+                    _SYSTEM_INSTRUCTIONS,
+                    timeout_s,
+                    workspace=workspace,
+                    task_id=task_id,
+                    abort_evt=abort_evt,
+                )
             else:
                 raw_text = asyncio.run(_run_agent_chat(prompt, _SYSTEM_INSTRUCTIONS, timeout_s))
         except Exception as exc:
@@ -303,7 +469,68 @@ class AntigravityBridge:
         elapsed = round(time.monotonic() - t0, 2)
         extracted = extract_files(raw_text, clean_targets)
         generated = {p: extracted[p] for p in clean_targets if p in extracted}
+        # Accept target files written directly to disk by agentic `agy-cli` tool calls (strictly symlink-safe)
+        if backend == "agy-cli":
+            for rel in clean_targets:
+                if rel in generated:
+                    continue
+                fp = workspace / rel
+                if fp.is_symlink():
+                    continue
+                if fp.is_file() and fp.resolve().is_relative_to(ws_resolved) and fp.stat().st_size > 0:
+                    cur_h = _hashlib.sha256(fp.read_bytes()).hexdigest()
+                    if pre_hashes.get(rel) != cur_h:
+                        generated[rel] = fp.read_text(encoding="utf-8", errors="replace")
         missing = [p for p in clean_targets if p not in generated]
+        issue = parse_issue_block(raw_text)
+        if issue is not None and (missing or not generated):
+            if auto_apply and generated:
+                ws_lock = _get_workspace_lock(workspace)
+                with ws_lock:
+                    for rel, content in generated.items():
+                        _atomic_write_text(workspace / rel, content)
+            iss_status = "blocked_fatal" if issue["type"] in FATAL_TYPES else "needs_input"
+            return {
+                "status": iss_status,
+                "task_id": task_id,
+                "provider": backend,
+                "elapsed_s": elapsed,
+                "issue": issue,
+                "partial_files": sorted(generated.keys()),
+                "error_type": issue["type"],
+                "error": f"[{issue['type']}] {issue['title']} — Needed: {issue['needed']}",
+            }
+        if missing and not (abort_evt is not None and abort_evt.is_set()):
+            # Fast 1-shot formatting retry on missing ===FILE:=== markers before giving up
+            try:
+                fmt_prompt = (
+                    prompt
+                    + f"\n\nFORMAT ERROR: Your previous response omitted required ===FILE: ...=== delimiters for: "
+                    f"{', '.join(missing)}. Output ONLY the complete file(s) using exact markers:\n"
+                    + "\n".join(f"===FILE: {p}===\n<complete content>\n===END_FILE===" for p in missing)
+                )
+                r_to = min(90.0, float(timeout_s))
+                if self._runner_fn is not None:
+                    r_raw = self._runner_fn(fmt_prompt, _SYSTEM_INSTRUCTIONS, r_to)
+                elif backend == "agy-cli":
+                    r_raw = _run_agy_cli(
+                        agy_bin,
+                        fmt_prompt,
+                        _SYSTEM_INSTRUCTIONS,
+                        r_to,
+                        workspace=workspace,
+                        task_id=task_id,
+                        abort_evt=abort_evt,
+                    )
+                else:
+                    r_raw = asyncio.run(_run_agent_chat(fmt_prompt, _SYSTEM_INSTRUCTIONS, r_to))
+                r_ext = extract_files(r_raw, clean_targets)
+                for p in missing:
+                    if p in r_ext:
+                        generated[p] = r_ext[p]
+                missing = [p for p in clean_targets if p not in generated]
+            except Exception:
+                pass
         if missing:
             log_path = _log_failed_response(task_id, 1, backend, backend, raw_text)
             return {
@@ -321,6 +548,19 @@ class AntigravityBridge:
             if ok and auto_apply:
                 for rel, content in generated.items():
                     _atomic_write_text(workspace / rel, content)
+            elif not ok and backend == "agy-cli":
+                # Roll back any broken direct-disk tool edits to pre-run state (never follow symlinks)
+                for rel, orig_b in pre_bytes.items():
+                    fp = workspace / rel
+                    if fp.is_symlink():
+                        fp.unlink(missing_ok=True)
+                        continue
+                    if not fp.resolve().is_relative_to(ws_resolved):
+                        continue
+                    if orig_b is None:
+                        fp.unlink(missing_ok=True)
+                    else:
+                        _atomic_write_text(fp, orig_b.decode("utf-8", errors="replace"))
 
         return {
             "status": "passed" if ok else "verify_failed",
@@ -328,6 +568,7 @@ class AntigravityBridge:
             "provider": backend,
             "model": backend,
             "applied": bool(ok and auto_apply),
+            "verified_in_dispatch": True,
             "files": clean_targets,
             "elapsed_s": elapsed,
             "verify_output": verify_out,

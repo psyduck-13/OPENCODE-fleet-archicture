@@ -17,6 +17,12 @@ import socket
 import sys
 import threading
 
+# On Wayland (GNOME Mutter), native Qt ignores window.move(x, y), breaking paired
+# Graph + Inspection grouping. Prefer XWayland (xcb) when DISPLAY is available
+# unless the caller explicitly set QT_QPA_PLATFORM (e.g. offscreen tests).
+if sys.platform.startswith("linux") and os.environ.get("DISPLAY") and "QT_QPA_PLATFORM" not in os.environ:
+    os.environ["QT_QPA_PLATFORM"] = "xcb"
+
 from PySide6 import QtCore as C, QtWidgets as W
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -25,13 +31,10 @@ if str(ROOT) not in sys.path:
 
 from node.node_graph_window import NodeGraphWindow
 from node.node_widget import NodeWidget
-from orchestrator.analyze_assign_popup import AnalyzeAssignPopup
-from orchestrator.assign_chooser_popup import AssignChooserPopup, ModeSwitchPopup
-from orchestrator.current_status_window import CurrentStatusWindow
 from orchestrator.orch_graph_window import OrchGraphWindow
 from orchestrator.orch_inspect_window import OrchInspectWindow
+from orchestrator.pipeline_board import PipelineBoardWindow
 from orchestrator.plan_view_window import PlanViewWindow
-from orchestrator.task_assign_popup import TaskAssignPopup
 
 IPC_SOCK_PATH = Path.home() / ".cache" / "fleet-control.sock"
 
@@ -115,15 +118,22 @@ def _start_ipc_server(bridge: _IpcBridge) -> None:
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
             srv.bind(str(IPC_SOCK_PATH))
+            try:
+                os.chmod(IPC_SOCK_PATH, 0o600)
+            except OSError:
+                pass
             srv.listen(8)
             while True:
                 conn, _ = srv.accept()
                 try:
+                    conn.settimeout(2.0)
                     data = conn.recv(256).decode("utf-8", "replace").strip()
                     if data:
                         for line in data.splitlines():
                             if line.strip():
                                 bridge.command.emit(line.strip())
+                except OSError:
+                    pass
                 finally:
                     conn.close()
         except Exception:
@@ -179,110 +189,20 @@ def main() -> int:
         node_graph.attached_child = node_inspect
         node_inspect.graph_win = node_graph
 
-    assign_popup: TaskAssignPopup | None = None
-    analyze_popup: AnalyzeAssignPopup | None = None
-    chooser_popup: AssignChooserPopup | None = None
-    switch_popup: ModeSwitchPopup | None = None
     plan_win: PlanViewWindow | None = None
-    status_win: CurrentStatusWindow | None = None
-    last_prompted_key: str = ""
-    last_analyze_key: str = ""
-    last_chooser_key: str = ""
+    status_win: PipelineBoardWindow | None = None
+    last_board_key: str = ""
 
-    def _show_mode_switch(target_mode: str, trigger: str, summary: str = "") -> None:
-        nonlocal switch_popup
-        switch_popup = ModeSwitchPopup(target_mode, trigger, summary)
-        switch_popup.show()
-        switch_popup.raise_()
-        switch_popup.activateWindow()
-
-    def _open_assign_popup(force: bool = False) -> None:
-        nonlocal assign_popup, last_prompted_key
-        if orch_inspect is None:
-            return
-        st = orch_inspect.client.store.read()
-        plan_path_str = str(st.get("active_plan_path") or "").strip()
-        if not plan_path_str or not Path(plan_path_str).is_file():
-            return
-        key = f"{plan_path_str}:{st.get('updated_at', 0)}"
-        if not force and key == last_prompted_key:
-            return
-        if assign_popup is not None and assign_popup.isVisible():
-            assign_popup.raise_()
-            assign_popup.activateWindow()
-            return
-        last_prompted_key = key
-        assign_popup = TaskAssignPopup(plan_path_str, client=orch_inspect.client)
-        assign_popup.execution_ready.connect(lambda _ids: _open_status_win())
-        assign_popup.show()
-        assign_popup.raise_()
-        assign_popup.activateWindow()
-
-    def _open_analyze_popup(force: bool = False) -> None:
-        nonlocal analyze_popup, last_analyze_key
-        if orch_inspect is None:
-            return
-        st = orch_inspect.client.store.read()
-        plan_path_str = str(st.get("active_plan_path") or "").strip()
-        if not plan_path_str or not Path(plan_path_str).is_file():
-            return
-        key = f"{plan_path_str}:{st.get('updated_at', 0)}"
-        if not force and key == last_analyze_key:
-            return
-        if analyze_popup is not None and analyze_popup.isVisible():
-            analyze_popup.raise_()
-            analyze_popup.activateWindow()
-            return
-        last_analyze_key = key
-        analyze_popup = AnalyzeAssignPopup(plan_path_str, client=orch_inspect.client)
-        analyze_popup.action_dispatched.connect(lambda _mode_out, _ids: _open_status_win())
-        analyze_popup.show()
-        analyze_popup.raise_()
-        analyze_popup.activateWindow()
-
-    def _open_chooser_popup(force: bool = False) -> None:
-        nonlocal chooser_popup, last_chooser_key
-        if orch_inspect is None:
-            return
-        st = orch_inspect.client.store.read()
-        plan_path_str = str(st.get("active_plan_path") or "").strip()
-        if not plan_path_str or not Path(plan_path_str).is_file():
-            return
-        key = f"{plan_path_str}:{st.get('updated_at', 0)}"
-        if not force and key == last_chooser_key:
-            return
-        if chooser_popup is not None and chooser_popup.isVisible():
-            chooser_popup.raise_()
-            chooser_popup.activateWindow()
-            return
-        last_chooser_key = key
-        chooser_popup = AssignChooserPopup(plan_path_str)
-        chooser_popup.chose_tasks.connect(lambda: _open_assign_popup(force=True))
-        chooser_popup.chose_checklist.connect(lambda: _open_analyze_popup(force=True))
-        chooser_popup.show()
-        chooser_popup.raise_()
-        chooser_popup.activateWindow()
-
-    def _poll_assign_hint() -> None:
+    def _clear_stale_hint() -> None:
         if orch_inspect is None:
             return
         try:
             st = orch_inspect.client.store.read()
             hint = str(st.get("next_mode_hint") or "").lower()
-            if hint == "assign-chooser":
-                _open_chooser_popup(force=False)
-            elif hint == "assign":
-                _open_assign_popup(force=False)
-            elif hint == "analyze-assign":
-                _open_analyze_popup(force=False)
+            if hint in ("assign-chooser", "assign", "analyze-assign"):
+                orch_inspect.client.store.update(next_mode_hint="")
         except Exception:
             pass
-
-    if orch_inspect is not None:
-        assign_timer = C.QTimer()
-        assign_timer.setInterval(2500)
-        assign_timer.timeout.connect(_poll_assign_hint)
-        assign_timer.start()
 
     def _open_plan_win() -> None:
         nonlocal plan_win
@@ -299,26 +219,56 @@ def main() -> int:
         nonlocal status_win
         if orch_inspect is None:
             return
+        _clear_stale_hint()
         if status_win is None:
-            status_win = CurrentStatusWindow(store=orch_inspect.client.store)
-        status_win.refresh()
+            status_win = PipelineBoardWindow(store=orch_inspect.client.store, client=orch_inspect.client)
+        else:
+            status_win.refresh(force=True)
         status_win.show()
         status_win.raise_()
         status_win.activateWindow()
+
+    if orch_inspect is not None:
+        orch_inspect._open_pipeline_board_cb = _open_status_win
+
+    def _poll_assign_hint() -> None:
+        nonlocal last_board_key
+        if orch_inspect is None:
+            return
+        try:
+            st = orch_inspect.client.store.read()
+            hint = str(st.get("next_mode_hint") or "").lower()
+            if hint in ("assign-chooser", "assign", "analyze-assign"):
+                plan_path_str = str(st.get("active_plan_path") or "").strip()
+                if not plan_path_str or not Path(plan_path_str).is_file():
+                    _clear_stale_hint()
+                    return
+                key = f"{plan_path_str}:{st.get('updated_at', 0)}"
+                if key == last_board_key:
+                    _clear_stale_hint()
+                    return
+                last_board_key = key
+                _open_status_win()
+        except Exception:
+            pass
+
+    if orch_inspect is not None:
+        assign_timer = C.QTimer()
+        assign_timer.setInterval(2500)
+        assign_timer.timeout.connect(_poll_assign_hint)
+        assign_timer.start()
 
     def _handle_ipc(cmd: str) -> None:
         if cmd in ("open_config", "toggle_orch_inspect"):
             _toggle_orch_inspect(orch_inspect)
         elif cmd == "open_plan":
             _open_plan_win()
-        elif cmd in ("open_assignment", "open_assign_popup"):
-            _open_chooser_popup(force=True)
+        elif cmd in ("open_pipeline_board", "open_assignment", "open_status", "open_assign_popup", "open_analyze_popup"):
+            _open_status_win()
         elif cmd in ("open_graph", "toggle_orch_graph", "toggle_orch"):
             _toggle_graph(orch_graph, slot=0, side="right")
-        elif cmd == "open_status":
-            _open_status_win()
-        elif cmd == "open_analyze_popup":
-            _open_analyze_popup(force=True)
+            if orch_inspect is not None:
+                orch_inspect._sync_timers()
         elif cmd in ("toggle_node_graph", "toggle_node"):
             _toggle_graph(node_graph, slot=0, side="left")
         elif cmd == "toggle_node_inspect":
@@ -326,8 +276,10 @@ def main() -> int:
         elif cmd == "show_both":
             _toggle_graph(orch_graph, slot=0, side="right") if (orch_graph and not orch_graph.isVisible()) else None
             _toggle_graph(node_graph, slot=0, side="left") if (node_graph and not node_graph.isVisible()) else None
+            if orch_inspect is not None:
+                orch_inspect._sync_timers()
         elif cmd == "hide_all":
-            for w in (orch_graph, orch_inspect, node_graph, node_inspect):
+            for w in (orch_graph, orch_inspect, node_graph, node_inspect, status_win, plan_win):
                 if w is not None:
                     w.hide()
         elif cmd == "refresh_all":
@@ -339,6 +291,10 @@ def main() -> int:
             if orch_inspect is not None:
                 orch_inspect.on_abort_workflow()
         elif cmd == "quit":
+            try:
+                IPC_SOCK_PATH.unlink(missing_ok=True)
+            except OSError:
+                pass
             app.quit()
 
     ipc = _IpcBridge()

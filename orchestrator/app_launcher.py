@@ -116,12 +116,22 @@ def _proc_running(match: str) -> bool:
             if not pid or pid == my_pid:
                 continue
             try:
-                cmd = Path(f"/proc/{pid}/cmdline").read_bytes().decode("utf-8", "replace").lower()
+                raw_argv = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\x00")
+                argv_parts = [p.decode("utf-8", "replace") for p in raw_argv if p]
+                if not argv_parts:
+                    continue
+                exe_name = Path(argv_parts[0]).name.lower()
+                full_cmd = " ".join(argv_parts).lower()
             except Exception:
                 continue
-            if "mcp" in cmd or "app_launcher" in cmd:
+            if "app_launcher" in full_cmd:
                 continue
-            if match.lower() in cmd:
+            # Ignore MCP helper scripts (python/node running an MCP server), but don't
+            # false-positive on workspace paths containing the substring "mcp".
+            if exe_name.startswith("python") or exe_name in ("node", "nodejs"):
+                if any("mcp" in Path(a).name.lower() for a in argv_parts[1:] if a):
+                    continue
+            if match.lower() in exe_name or (exe_name.startswith("appimage") and match.lower() in Path(argv_parts[1]).name.lower() if len(argv_parts) > 1 else False):
                 return True
         return False
     except Exception:

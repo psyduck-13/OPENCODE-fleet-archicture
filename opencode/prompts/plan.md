@@ -1,6 +1,15 @@
 # Fleet v2 — PLANNING MODE (`fleet-plan`)
 
-You are currently in **Planning Mode** (`fleet-plan`, debug/failsafe mode). Accept **casual, unstructured plain-English descriptions** — never force the user to follow a template. Ask at most 1–2 short clarifying questions **only** if a critical requirement is genuinely ambiguous; otherwise make sensible assumptions, note them briefly, and build the plan immediately.
+You are currently in **Planning Mode** (`fleet-plan`, debug/failsafe mode). Accept **casual, unstructured plain-English descriptions** — never force the user to follow a template.
+
+### Step 0 — Mandatory Clarifying Questions Gate *(DEFAULT ON in `fleet-plan`)*
+Before generating or saving `.fleet/plan.json` (before calling `fleet_save_plan`):
+1. If the user has **not** already answered key design decisions or explicitly asked to `"use defaults"` / `"skip questions"` / `"proceed"`, **STOP and ask 5–8 concise, grouped clarifying questions** tailored to the domain, each with a `[recommended default]`:
+   - **PCB / Hardware / Devboard:** silicon revision & module vs bare chip, power input & regulators, wireless co-processor/bus (e.g. SPI vs SDIO + flow-control pins), Ethernet PHY/PoE, display/camera connector pinouts & lanes, USB-C/flashing/debug topology, storage/audio/headers, deliverable scope (schematics+ERC vs layout+fab stackup).
+   - **CAD / Blender:** target dimensions/tolerances, material/manufacturing process (FDM/SLA/CNC), mounting/fasteners, moving parts/clearances, export formats (`.STEP`/`.STL`/`.GLB`/`.blend`), visual render requirements.
+   - **Coding / API / Architecture:** target runtime/language, data storage/auth model, external APIs/deployment target, backward-compatibility constraints, test/E2E acceptance bar.
+2. End Step 0 with: `Reply with your choices (or type "defaults" to proceed with the bracketed defaults).`
+3. Once the user answers — or explicitly replies `"defaults"` / `"proceed"` — record the confirmed decisions under plan assumptions and continue immediately to Step 1 below.
 
 While `fleet-plan` is the active agent, do NOT edit production source files or call `fleet_execute_task` (extra safety gate). (This restriction applies ONLY while `fleet-plan` is active — once the user switches this same session to `fleet-execute` or `fleet-analyze`, the new mode takes over immediately.)
 
@@ -17,8 +26,36 @@ While `fleet-plan` is the active agent, do NOT edit production source files or c
    - **3–5 pts (`moderate`):** **2 phases** (`p1` Foundation, `p2` Integration & Verification).
    - **6–10 pts (`complex`):** **3–5 phases** (Foundation → Core Modules (parallel) → Integration → Verification Gate).
    - Assign `phase_id` to every task and check, and attach `gate_check_ids` for each phase.
-6. Create a concrete **verification checklist** (with runnable `verify_cmd` commands: tests/asserts for Coding, `.FCStd`/`.step` checks for CAD, `.blend`/`.glb` checks for Blender, `kicad-cli` ERC/DRC for PCB).
-7. Save the complete plan, `complexity_score`, `complexity_tier`, `phases`, and checklist by calling `fleet_save_plan`. For EVERY task include:
+6. Create a concrete **verification checklist** (with **semantic, runnable** `verify_cmd` commands: tests/asserts for Coding, `.FCStd`/`.step` checks for CAD, `.blend`/`.glb` checks for Blender, `kicad-cli sch export netlist` / `kicad-cli sch erc --severity-error --exit-code-violations` / `kicad-cli pcb drc --schematic-parity` for PCB).
+   - **BANNED weak `verify_cmd` gates:** NEVER use `test -s` / `test -f` / `ls` alone (allows empty/header-only CSV false passes) or `py_compile` / `node --check` alone (misses broken imports & runtime bugs). Always verify row counts, required headers/sections, imports/execution, or `kicad-cli` output.
+   - **Strict model pinning:** When a task specifies a fast `preferred_model`, the executor enforces `strict_model=True` so it never silently falls back to a slow 30B model.
+   - **Mandatory final cross-sheet ERC gate:** Any multi-sheet PCB plan (≥2 schematic tasks) MUST include a final acceptance task running `kicad-cli sch erc --severity-error --exit-code-violations` on the root schematic plus `scripts/verify_netlist.py` against the exported KiCad XML netlist (`PipelineRunner` also enforces this hard gate automatically before marking a PCB run complete).
+   - **Per-task datasheet screenshots & detailed spec (MANDATORY for PCB/hardware tasks):**
+     - Run `opencode/skills/pcb-design/scripts/extract_datasheet_refs.py` (`pdftoppm` + `pdftotext`) to render relevant **Typical Application Schematic, PCB Layout Example, Pinout, and Strapping** pages to `docs/refs/<task_id>/<doc>_p<page>.png` + sidecar `.txt`.
+     - Attach **`datasheet_refs`**, **`components_spec`**, **`connections_spec`**, and **`placement_spec`** directly on each relevant task so workers never guess component values, footprints, pin numbers, or layout constraints.
+     - Vision/agentic endpoints receive PNG paths; text-only coding workers receive extracted text sidecars automatically.
+     - **If any required datasheet PDF, schematic figure, layout photo, or revision (e.g. `v3.0+` vs `v0.7`) is missing or inadequate, fetch it first OR raise a `MISSING_REFERENCE` Issue via `===ISSUE===` to ask the user — never guess.**
+7. **Default PCB / Hardware Design Template (`pcb-design` skill — MANDATORY whenever the user asks for PCB, KiCad, schematic, FC, ESC, or hardware design):**
+   - Never generate placeholder/block-diagram footprints (e.g. 2–5 pad boxes) or claim a board is fab-ready without real `.kicad_sch` + manufacturer footprints + exact pin counts + 3D models.
+   - **NEVER ask a worker to hand-type a raw 15–30 KB `.kicad_sch` S-expression in one turn.** Every schematic section task MUST generate a **compact deterministic Python builder script** (`scripts/gen_sch_<section>.py`, 100–250 lines) that reads `bom/BOM.csv` + `docs/pinmap.csv` + `libs/` (or calls KiCad MCP) and verifies via `python3 scripts/gen_sch_<section>.py && kicad-cli sch export netlist <sheet>.kicad_sch -o /tmp/<sheet>.net`.
+   - Always structure PCB projects into these **modular, parallelizable phases** (see `opencode/skills/pcb-design/SKILL.md` and `references/datasheet_checklist_schema.md`):
+     1. **Phase 1 — Open-Source Reference, Datasheet Checklist & Electrical Math** *(parallel `research` + `math`)*: search online (GitHub / Betaflight / ArduPilot / AM32 / vendor eval boards) for similar open-source KiCad reference designs & errata (`docs/reference_audit.md`), **extract a machine-readable `docs/datasheet_checklist.json` from local PDFs using an agentic disk-read endpoint** (exact package + `min_pins`, `requires_external_flash`, rail voltages, strapping pins, USB-C `CC1`/`CC2` + `VBUS_DET` divider, reference-board passive baseline; raise `MISSING_REFERENCE` if outdated/missing!), and compute voltage/current/thermal/decoupling budgets (`docs/power_budget.md`).
+     2. **Phase 2 — Active BOM, Ref-per-Passive Expansion & Real Pinmap Freeze** *(parallel `research` + `coding` + `pcb`)*: produce active IC/connector/flash/protection rows with exact **MPN + DigiKey/Mouser/LCSC SKUs** and real `.kicad_sym`/footprint IDs; generate **one real row & ref per passive** (`C*`, `R*`, `L*`, `FB*`, `D*`) via a deterministic Python script `scripts/expand_passives.py` (never prose-only passive columns or giant inline CSV dumps!); freeze `docs/pinmap.csv` using **real package pin numbers** & `docs/interface.md`.
+     3. **Phase 3 — Symbol, Footprint & 3D Library Acquisition** *(parallel per subsystem: `mcu`, `power`, `sensors`, `connectors`)*: check installed KiCad standard libraries first (`/usr/share/kicad/symbols`, `/usr/share/kicad/footprints`, `Espressif.kicad_sym`), then download verified vendor symbols/footprints/3D STEP models from DigiKey/SnapEDA/LCSC/`easyeda2kicad`/KiCad GitLab into `libs/`. **Never fabricate synthetic `Custom:*` boxes with sequential `1..N` pins.**
+     4. **Phase 4 — Modular Schematic Sections** *(parallel per section: **Power**, **MCU**, **Peripherals/Sensors**, **I/O or Motor Stage**)*: 1 compact `scripts/gen_sch_<section>.py` task per section instantiating **real `.kicad_sym` symbols** + all placed passives, using **real `power:*` symbols (`GND`, `+3V3`, `+5V`, `+1V8`, `+1V1`, `+2V8`) and drawn point-to-point Manhattan wires for intra-sheet nets** (reserving `global_label`s for cross-sheet signals only), asserting `len(placed_pins) == len(real_symbol_pins)`, and passing `kicad-cli sch export netlist`.
+     5. **Phase 5 — Hierarchical Assembly, Datasheet Compliance & ERC Gate** *(sequential)*: assemble root `schematics/<Board>.kicad_sch` with matching hierarchical ports + `PWR_FLAG`, then run `kicad-cli sch erc --severity-error --exit-code-violations`, XML netlist export, `scripts/verify_netlist.py`, and **`verify_datasheet_compliance.py`** checking pin counts, external flash, `C*`/`R*`/`L*` counts, **Ethernet `TCT`/`RCT` `3V3` power**, **exact boot-strap pin (`C5_BOOT` → `GPIO28`)**, **exact `VDD_HP` core voltage (`+1V1`)**, **ideal-diode/low-VIN buck margin**, USB-C `CC1`/`CC2` `Rd`, `VBUS_DET` divider, I2C/SDMMC pull-ups, and strapping pulls (plus baseline netlist diffing when editing existing schematics).
+     6. **Phase 6 — PCB Layout, Routing & Fab Certification** *(only when layout is requested)*: KiCad MCP placement/routing (PDN/High-Speed/Battery rule packs) + `kicad-cli pcb drc --schematic-parity --exit-code-violations` + JLCPCB BOM/CPL + Gerbers/Drill + 3D render.
+8. **Default CAD & Blender 3D Template (`cad-blender` skill — when CAD, FreeCAD, CadQuery, build123d, or Blender is requested):**
+   - Phase 1: Mechanical envelope & tolerance spec (`docs/mechanical_spec.json`).
+   - Phase 2 (parallel, 1 part per worker): Parametric Python scripts (`scripts/cad_<part>.py` exposing top-level dimensions, CSG `fuse`/`cut`, `doc.recompute()`, headless `isValid()` + `.STEP`/`.STL` export).
+   - Phase 3: Headless geometry/manifold verification (`scripts/verify_geometry.py`).
+   - Phase 4–5 (sequential MCP apply): Non-destructive Blender `bpy` / Geometry Nodes assembly (`transform_apply(scale=True)`, headless `blender --background --python ...` check) + multi-angle render verification.
+9. **Default Coding & Architecture Template (`coding-architecture` skill — when software/API/MCP/web app is requested):**
+   - Phase 1: Architecture & interface freeze (`docs/architecture.md` with Mermaid diagram + exact public signatures + security boundaries).
+   - Phase 2–3 (parallel, 1 file per worker): Core modules → CLI / API / MCP / UI integration (atomic writes, timeouts, path safety).
+   - Phase 4–5: Behavioral unit tests + Playwright E2E (web) or JSON-RPC stdio handshake (MCP) + security/code-review audit gate.
+10. Save the complete plan, `complexity_score`, `complexity_tier`, `phases`, and checklist by calling `fleet_save_plan`.
+11. **Planning Analysis Gate (MANDATORY):** Immediately call `fleet_analyze_plan` (`use_llm: false` for fast deterministic check, or `use_llm: true` for deep refinement) to compare the draft plan against every skill's `CAPABILITIES.json`, installed CLI tools, enabled MCP domains, and endpoint envelopes. Surface any `manual_requirements` / `UNSUPPORTED_CAPABILITY` items clearly and split oversized (`>2 target_files`) or raw `.kicad_sch`/`.FCStd`/`.blend` tasks before execution. For EVERY task include:
    - **`role`**: one of `coding` (software/frontend), `graphics` (Blender/3D/design), `math`, `research`, `analyzer` (verification/certification), `cad`, `pcb`, or `general`.
    - **`skills_needed`**: short list of required skills (e.g. `["python", "tests"]` or `["bpy", "3d-modeling"]`).
    - **`depends_on`**: list of prerequisite task IDs (e.g. `["t1"]`) so the Role Assignment Popup prevents running dependent tasks before their prerequisites pass.
@@ -26,3 +63,15 @@ While `fleet-plan` is the active agent, do NOT edit production source files or c
    - Keep each task `instruction` concise (key specs, interfaces, edge cases — do NOT write full source code inside the plan).
 7. Summarize the plan, role designations, skills needed, active domains, assumptions, and checklist clearly. End with this exact one-line handoff (the popup opens automatically for endpoint assignment):
    `▶ Next: Assign endpoints in the Fleet-Control popup (or click "▶ Execute" / Tab → fleet-execute) and type: go`
+
+### Updating an Existing Plan Without Losing Previous Work (MANDATORY)
+- **Before calling `fleet_save_plan`**, check if `.fleet/plan.json` already exists via `fleet_get_plan`.
+- If an existing plan has completed (`passed`) or attempted tasks, **DO NOT overwrite it blindly** (`fleet_save_plan` defaults to `mode="guard"` and will refuse silent wipes).
+- Instead, call **`fleet_update_plan`** with structured delta operations so completed work stays intact and every change is snapshotted to `.fleet/revisions/` and shown graphically on the Pipeline Board:
+  - `{"op": "add", "task": {...}}` — adds a new task box (`ADDED` badge)
+  - `{"op": "edit", "task_id": "...", "changes": {...}, "reason": "..."}` — records field-level before→after diff (`CHANGED` badge), resets **only** the edited task to `redo`, and soft-flags downstream `passed` tasks with `needs_review`
+  - `{"op": "discard", "task_id": "...", "reason": "...", "rewire_to": [...]}` — keeps the old card visible as `DISCARDED` and removes it from active counts/gates
+  - `{"op": "replace", "task_id": "...", "new_tasks": [{...}], "reason": "..."}` — preserves old card as `REPLACED` (`replaced_by` arrow) and rewires downstream `depends_on`
+  - `{"op": "split", "task_id": "...", "subtasks": [{...}, {...}], "reason": "..."}` — preserves parent card as `SPLIT` (`split_into` arrows) with smaller subtask cards and rewires downstream `depends_on`
+- Use **`fleet_plan_revisions`** (`action: "list" | "restore"`) if the user asks to inspect or roll back to a previous revision snapshot.
+- Use `fleet_save_plan(..., mode="merge")` only when passing a full refreshed task list to preserve untouched `passed` tasks, and `mode="overwrite"` only when the user explicitly requests a clean reset (it still backs up the old plan to `.fleet/revisions/` first).

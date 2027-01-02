@@ -35,6 +35,12 @@ def format_task_tag(task: dict[str, Any]) -> str:
         base = f"PARTIALLY COMPLETED (HAS BUGS) · {tag}" if attempts > 0 else "PARTIALLY COMPLETED (HAS BUGS)"
     elif st == "aborted":
         base = "PARTIALLY COMPLETED (HAS BUGS) · ABORTED"
+    elif st == "needs_input":
+        base = f"NEEDS INPUT ({task.get('error_type') or 'ISSUE'})"
+    elif st == "blocked_fatal":
+        base = f"FATAL BLOCKER ({task.get('error_type') or 'FATAL'})"
+    elif st == "mcp_required":
+        base = "MCP REQUIRED"
     else:
         base = "PENDING"
     return f"`{base}`"
@@ -88,6 +94,26 @@ def render_status_markdown(plan: dict[str, Any]) -> str:
     if plan.get("summary"):
         lines.extend([str(plan["summary"]).strip(), ""])
 
+    final_gate = plan.get("final_acceptance_gate")
+    if isinstance(final_gate, dict) and final_gate.get("applicable"):
+        g_ok = bool(final_gate.get("ok"))
+        g_lbl = "`PASS`" if g_ok else "`FAIL`"
+        lines.extend([
+            "## Final Acceptance Gate (Cross-Sheet ERC + Netlist)",
+            "",
+            f"- **Status:** {g_lbl} · **Root:** `{final_gate.get('root_schematic') or 'missing'}` · **Sheets:** {final_gate.get('sheet_count', 0)}",
+        ])
+        for err_ln in (final_gate.get("errors") or []):
+            lines.append(f"- **Error:** {str(err_ln)[:300]}")
+        lines.append("")
+
+    vw = list(plan.get("verify_warnings") or [])
+    if vw:
+        lines.extend(["## Weak Verify Gate Warnings", ""])
+        for w in vw:
+            lines.append(f"- **`{w.get('task_id')}` (`{w.get('code')}`):** {w.get('message')}")
+        lines.append("")
+
     if phases:
         lines.extend([
             "## Phase Gates",
@@ -95,11 +121,13 @@ def render_status_markdown(plan: dict[str, Any]) -> str:
             "| Phase | Title | Gate Checks | Gate Status |",
             "|---|---|---|---|",
         ])
+        from mcp_server.planner import compute_phase_gate_status
+        live_gates = compute_phase_gate_status(plan)
         for p in phases:
             pid = str(p.get("id") or "")
             ptitle = str(p.get("title") or pid).replace("|", "/")
             gids = ", ".join(p.get("gate_check_ids") or []) or "—"
-            gst = str(p.get("gate_status") or "pending").upper()
+            gst = str(live_gates.get(pid) or p.get("gate_status") or "pending").upper()
             lines.append(f"| `{pid}` | {ptitle} | {gids} | `{gst}` |")
         lines.append("")
 
@@ -172,17 +200,7 @@ def render_status_markdown(plan: dict[str, Any]) -> str:
 
 def write_status_report(workspace: Path, plan: dict[str, Any]) -> Path:
     """Atomically write `.fleet/STATUS.md` so another tab can read it live safely."""
+    from orchestrator.state import atomic_write_text
     out_path = Path(workspace).resolve() / ".fleet" / "STATUS.md"
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    text = render_status_markdown(plan)
-    fd, tmp_name = tempfile.mkstemp(dir=out_path.parent, prefix=".fleet-status-", suffix=".tmp")
-    tmp = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(text)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, out_path)
-    finally:
-        tmp.unlink(missing_ok=True)
+    atomic_write_text(out_path, render_status_markdown(plan))
     return out_path

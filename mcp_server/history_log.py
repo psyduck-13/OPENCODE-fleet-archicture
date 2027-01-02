@@ -13,11 +13,12 @@ import threading
 import time
 from typing import Any
 
-from orchestrator.state import atomic_write_json, load_json_safe
+from orchestrator.state import atomic_write_json, file_lock, load_json_safe
 
 _HIST_LOCK = threading.Lock()
 DEFAULT_HISTORY_PATH = Path.home() / ".config" / "fleet-v2" / "task_history.jsonl"
 DEFAULT_SUMMARY_PATH = Path.home() / ".config" / "fleet-v2" / "task_history_summary.json"
+MAX_HISTORY_JSONL_BYTES = 5 * 1024 * 1024
 
 
 def _efficiency_score(success_rate: float, avg_elapsed_s: float) -> float:
@@ -61,9 +62,12 @@ def record_outcome(
         "error": str(error or "")[:300],
     }
 
-    with _HIST_LOCK:
+    with _HIST_LOCK, file_lock(summary_path):
         try:
             history_path.parent.mkdir(parents=True, exist_ok=True)
+            if history_path.is_file() and history_path.stat().st_size > MAX_HISTORY_JSONL_BYTES:
+                tail_lines = history_path.read_text(encoding="utf-8", errors="replace").splitlines()[-5000:]
+                history_path.write_text("\n".join(tail_lines) + "\n", encoding="utf-8")
             with history_path.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(event) + "\n")
         except Exception:

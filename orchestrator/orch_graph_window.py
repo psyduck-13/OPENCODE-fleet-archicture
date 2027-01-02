@@ -117,14 +117,23 @@ class OrchGraphWindow(W.QWidget):
 
     def moveEvent(self, event: G.QMoveEvent) -> None:
         super().moveEvent(event)
+        if getattr(self, "_syncing_pos", False):
+            return
         if self.attached_child is not None and self.attached_child.isVisible():
-            self.attached_child.move(self.x(), self.y() + self.height() - 2)
+            self._syncing_pos = True
+            try:
+                setattr(self.attached_child, "_syncing_pos", True)
+                self.attached_child.move(self.x(), self.y() + self.height() - 2)
+            finally:
+                setattr(self.attached_child, "_syncing_pos", False)
+                self._syncing_pos = False
 
     def mousePressEvent(self, event: G.QMouseEvent) -> None:
         if event.button() == C.Qt.LeftButton:
-            wh = self.windowHandle()
-            if wh and wh.startSystemMove():
-                return
+            if W.QApplication.platformName() == "wayland":
+                wh = self.windowHandle()
+                if wh and wh.startSystemMove():
+                    return
             self._drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
 
     def mouseMoveEvent(self, event: G.QMouseEvent) -> None:

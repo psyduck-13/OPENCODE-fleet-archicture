@@ -1,13 +1,15 @@
 """Shared atomic configuration, state, token, and path helpers for OpenCode Fleet v2."""
 from __future__ import annotations
 
+from contextlib import contextmanager
+import fcntl
 import json
 import os
 from pathlib import Path
 import tempfile
 import threading
 import time
-from typing import Any
+from typing import Any, Iterator
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 CONFIG_DIR = PROJECT_ROOT / "config"
@@ -25,24 +27,166 @@ DEFAULT_DOMAINS = {"coding": True, "cad": False, "blender": False, "pcb": False}
 VALID_ONLINE_ENDPOINTS = ("deepseek", "nemotron", "openai", "antigravity")
 DEFAULT_ONLINE_ENDPOINTS = {"deepseek": True, "nemotron": True, "openai": True, "antigravity": True}
 
+ALL_EFFORT_LEVELS = ("default", "low", "medium", "high", "xhigh", "max")
+_BAKED_EFFORT_SUFFIXES = ("low", "medium", "high", "xhigh", "max")
+
+# Empirically verified model -> supported effort options per online endpoint.
+MODEL_SUPPORTED_EFFORTS: dict[str, dict[str, tuple[str, ...]]] = {
+    "nemotron": {
+        "nvidia/nemotron-3.5-lightning-30b-a3b": ("default", "high", "max"),
+        "nvidia/nemotron-3.5-super-vl-120b-a12b": ("default", "low", "high"),
+        "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning": ("default", "high", "max"),
+        "nvidia/nemotron-3.5-bolt-e4b": ("default",),
+        "nvidia/nemotron-3-ultra-550b-a55b": ("default",),
+        "moonshotai/kimi-k3.1-pro": ("default", "low", "high", "max"),
+        "qwen/qwen4-35b-a3b": ("default",),
+        "z-ai/glm-5.3-flash": ("default",),
+        "minimaxai/minimax-m3.1-flash": ("default",),
+    },
+    "openai": {
+        "gpt-6.2-sol": ALL_EFFORT_LEVELS,
+        "gpt-6.2-sol-fast": ALL_EFFORT_LEVELS,
+        "gpt-6.3-astra": ALL_EFFORT_LEVELS,
+        "gpt-6.3-astra-fast": ALL_EFFORT_LEVELS,
+        "gpt-6.2-astra": ALL_EFFORT_LEVELS,
+        "gpt-6.1-sol": ALL_EFFORT_LEVELS,
+        "gpt-6.1-terra": ALL_EFFORT_LEVELS,
+        "gpt-6-sol": ALL_EFFORT_LEVELS,
+        "gpt-6-luna": ALL_EFFORT_LEVELS,
+        "gpt-5.6-luna": ALL_EFFORT_LEVELS,
+    },
+    "antigravity": {
+        "": ("default", "low", "medium", "high", "xhigh"),
+        "default": ("default", "low", "medium", "high", "xhigh"),
+        "default (agy)": ("default", "low", "medium", "high", "xhigh"),
+    },
+}
+
+
+def supported_efforts_for_model(endpoint_id: str, model_name: str) -> list[str]:
+    """Return the exact ordered list of valid effort options for (endpoint_id, model_name)."""
+    ep = str(endpoint_id or "").strip().lower()
+    if ep in ("nvidia", "nemotron"):
+        ep = "nemotron"
+    elif ep in ("codex", "openai"):
+        ep = "openai"
+    elif ep in ("agy", "agy-cli", "antigravity"):
+        ep = "antigravity"
+    m = str(model_name or "").strip()
+    m_low = m.lower()
+
+    if ep == "antigravity":
+        if not m_low or m_low in ("default", "default (agy)"):
+            return ["default", "low", "medium", "high", "xhigh"]
+        # Models with a baked-in effort suffix (e.g. gemini-4-neon-high) reject any other --effort
+        for lvl in _BAKED_EFFORT_SUFFIXES:
+            if m_low.endswith(f"-{lvl}"):
+                return ["default"]
+        return ["default", "low", "medium", "high", "xhigh"]
+
+    ep_map = MODEL_SUPPORTED_EFFORTS.get(ep)
+    if ep_map:
+        if m in ep_map:
+            return list(ep_map[m])
+        # Case-insensitive or provider-stripped lookup (e.g. "nvidia/qwen/qwen4-35b-a3b")
+        m_stripped = m_low
+        if m_stripped.startswith(f"{ep}/"):
+            m_stripped = m_stripped[len(ep) + 1:]
+        if ep == "nemotron" and m_stripped.startswith("nvidia/") and m_stripped.count("/") >= 2:
+            m_stripped = m_stripped[len("nvidia/"):]
+        for k, vals in ep_map.items():
+            if k.lower() == m_low or k.lower() == m_stripped:
+                return list(vals)
+    if ep == "openai":
+        return list(ALL_EFFORT_LEVELS)
+    return list(ALL_EFFORT_LEVELS)
+
+
+def sanitize_effort_for_model(endpoint_id: str, model_name: str, effort: str) -> str:
+    """Return a valid non-default effort for (endpoint_id, model_name), or '' (default) if unsupported."""
+    eff = str(effort or "").strip().lower()
+    if not eff or eff == "default":
+        return ""
+    valid = supported_efforts_for_model(endpoint_id, model_name)
+    if eff in valid:
+        return eff
+    # For Antigravity default model, clamp 'max' -> 'xhigh' instead of failing with INVALID
+    ep = str(endpoint_id or "").strip().lower()
+    if ep in ("agy", "agy-cli", "antigravity") and eff == "max" and "xhigh" in valid:
+        return "xhigh"
+    return ""
+
 _LOCK = threading.RLock()
+
+
+@contextmanager
+def file_lock(path: Path) -> Iterator[None]:
+    """Cross-process advisory lock using a sibling `.lock` file (`fcntl.flock`)."""
+    lock_path = Path(str(path) + ".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def atomic_write_text(path: Path, text: str, *, preserve_mode: bool = False, dir_mode: int | None = None) -> None:
+    """Atomically write UTF-8 text with flush + fsync + parent-dir fsync."""
+    path = Path(path)
+    if dir_mode is not None:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=dir_mode)
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    orig_mode: int | None = None
+    if preserve_mode and path.is_file() and not path.is_symlink():
+        try:
+            orig_mode = path.stat().st_mode & 0o777
+        except OSError:
+            orig_mode = None
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".fleet-", suffix=".tmp")
+    tmp = Path(tmp_name)
+    fh = None
+    try:
+        fh = os.fdopen(fd, "w", encoding="utf-8")
+        fd = -1
+        fh.write(text)
+        fh.flush()
+        os.fsync(fh.fileno())
+        fh.close()
+        fh = None
+        if orig_mode is not None:
+            os.chmod(tmp, orig_mode)
+        os.replace(tmp, path)
+        try:
+            dfd = os.open(str(path.parent), os.O_RDONLY)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+        except OSError:
+            pass
+    finally:
+        if fh is not None:
+            try:
+                fh.close()
+            except Exception:
+                pass
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        tmp.unlink(missing_ok=True)
 
 
 def atomic_write_json(path: Path, data: dict[str, Any]) -> None:
     """Atomically write JSON with fsync + os.replace so concurrent readers never see partial files."""
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".fleet-", suffix=".tmp")
-    tmp = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(data, fh, indent=2)
-            fh.write("\n")
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, path)
-    finally:
-        tmp.unlink(missing_ok=True)
+    atomic_write_text(path, json.dumps(data, indent=2) + "\n", dir_mode=0o700 if Path(path).parent == DEFAULT_STATE_DIR else None)
 
 
 def load_json_safe(path: Path, fallback: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -86,7 +230,10 @@ def load_node_token(state_dir: Path = DEFAULT_STATE_DIR) -> str:
         return env_tok
     token_path = Path(state_dir) / TOKEN_FILE_NAME
     if token_path.is_file():
-        return token_path.read_text(encoding="utf-8").strip()
+        try:
+            return token_path.read_text(encoding="utf-8").strip()
+        except OSError:
+            return ""
     return ""
 
 
@@ -124,6 +271,12 @@ class FleetStateStore:
             "tracked_plans": [],
             "active_tasks": {},
             "next_mode_hint": "",
+            "auto_replan_enabled": True,
+            "infra_diag_threshold": 2,
+            "same_error_diag_threshold": 5,
+            "max_auto_replan_depth": 2,
+            "replan_endpoint": "auto",
+            "replan_model": "",
             "updated_at": time.time(),
         }
 
@@ -148,9 +301,9 @@ class FleetStateStore:
                     if k in VALID_ONLINE_ENDPOINTS:
                         base["enabled_online_endpoints"][k] = bool(v)
             if isinstance(saved.get("selected_models"), dict):
-                base["selected_models"].update({k: str(v) for k, v in saved["selected_models"].items() if v})
+                base["selected_models"].update({str(k).strip(): str(v).strip() for k, v in saved["selected_models"].items() if str(k).strip() and str(v).strip()})
             if isinstance(saved.get("selected_efforts"), dict):
-                base["selected_efforts"].update({k: str(v) for k, v in saved["selected_efforts"].items() if v})
+                base["selected_efforts"].update({str(k).strip(): str(v).strip() for k, v in saved["selected_efforts"].items() if str(k).strip() and str(v).strip()})
             if isinstance(saved.get("active_plan_path"), str):
                 base["active_plan_path"] = saved["active_plan_path"]
             if isinstance(saved.get("tracked_plans"), list):
@@ -159,11 +312,36 @@ class FleetStateStore:
                 base["active_tasks"] = {str(k): str(v) for k, v in saved["active_tasks"].items() if v}
             if isinstance(saved.get("next_mode_hint"), str):
                 base["next_mode_hint"] = saved["next_mode_hint"]
+            if "auto_replan_enabled" in saved:
+                base["auto_replan_enabled"] = bool(saved["auto_replan_enabled"])
+            if saved.get("infra_diag_threshold") is not None:
+                try:
+                    base["infra_diag_threshold"] = max(1, min(10, int(saved["infra_diag_threshold"])))
+                except (TypeError, ValueError):
+                    pass
+            if saved.get("same_error_diag_threshold") is not None:
+                try:
+                    base["same_error_diag_threshold"] = max(2, min(20, int(saved["same_error_diag_threshold"])))
+                except (TypeError, ValueError):
+                    pass
+            if saved.get("max_auto_replan_depth") is not None:
+                try:
+                    base["max_auto_replan_depth"] = max(0, min(5, int(saved["max_auto_replan_depth"])))
+                except (TypeError, ValueError):
+                    pass
+            if isinstance(saved.get("replan_endpoint"), str) and saved["replan_endpoint"].strip():
+                base["replan_endpoint"] = saved["replan_endpoint"].strip()
+            if isinstance(saved.get("replan_model"), str):
+                base["replan_model"] = saved["replan_model"].strip()
+            # Preserve unknown forward-compatible keys instead of silently dropping them on save
+            for k, v in saved.items():
+                if k not in base:
+                    base[k] = v
             base["updated_at"] = saved.get("updated_at", base["updated_at"])
             return base
 
     def update(self, **changes: Any) -> dict[str, Any]:
-        with _LOCK:
+        with _LOCK, file_lock(self.state_path):
             data = self.read()
             if "active_master" in changes:
                 m = str(changes["active_master"]).lower()
@@ -186,9 +364,29 @@ class FleetStateStore:
                     if k in VALID_ONLINE_ENDPOINTS:
                         data["enabled_online_endpoints"][k] = bool(v)
             if "selected_models" in changes and isinstance(changes["selected_models"], dict):
-                data["selected_models"].update({k: str(v) for k, v in changes["selected_models"].items()})
+                cur_m = dict(data.get("selected_models") or {})
+                for k, v in changes["selected_models"].items():
+                    ks = str(k).strip()
+                    vs = str(v).strip()
+                    if not ks:
+                        continue
+                    if vs:
+                        cur_m[ks] = vs
+                    else:
+                        cur_m.pop(ks, None)
+                data["selected_models"] = cur_m
             if "selected_efforts" in changes and isinstance(changes["selected_efforts"], dict):
-                data["selected_efforts"].update({k: str(v) for k, v in changes["selected_efforts"].items()})
+                cur_e = dict(data.get("selected_efforts") or {})
+                for k, v in changes["selected_efforts"].items():
+                    ks = str(k).strip()
+                    vs = str(v).strip()
+                    if not ks:
+                        continue
+                    if vs:
+                        cur_e[ks] = vs
+                    else:
+                        cur_e.pop(ks, None)
+                data["selected_efforts"] = cur_e
             if "active_plan_path" in changes:
                 ap = str(changes["active_plan_path"] or "")
                 data["active_plan_path"] = ap
@@ -209,6 +407,18 @@ class FleetStateStore:
                 data["active_tasks"] = cur
             if "next_mode_hint" in changes:
                 data["next_mode_hint"] = str(changes["next_mode_hint"] or "").lower()
+            if "auto_replan_enabled" in changes:
+                data["auto_replan_enabled"] = bool(changes["auto_replan_enabled"])
+            if "infra_diag_threshold" in changes:
+                data["infra_diag_threshold"] = max(1, min(10, int(changes["infra_diag_threshold"])))
+            if "same_error_diag_threshold" in changes:
+                data["same_error_diag_threshold"] = max(2, min(20, int(changes["same_error_diag_threshold"])))
+            if "max_auto_replan_depth" in changes:
+                data["max_auto_replan_depth"] = max(0, min(5, int(changes["max_auto_replan_depth"])))
+            if "replan_endpoint" in changes:
+                data["replan_endpoint"] = str(changes["replan_endpoint"] or "auto").strip() or "auto"
+            if "replan_model" in changes:
+                data["replan_model"] = str(changes["replan_model"] or "").strip()
             data["updated_at"] = time.time()
             atomic_write_json(self.state_path, data)
             return data

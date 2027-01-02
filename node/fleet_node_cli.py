@@ -27,6 +27,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any
 
@@ -43,6 +44,25 @@ def _opener() -> urllib.request.OpenerDirector:
     return urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
+def _load_token_for_remote(base: str) -> str:
+    try:
+        host = (urllib.parse.urlparse(base).hostname or "").lower()
+        if host in ("127.0.0.1", "localhost", "::1"):
+            return ""
+    except Exception:
+        return ""
+    tok = os.environ.get("FLEET_NODE_TOKEN", "").strip()
+    if tok:
+        return tok
+    tok_path = Path.home() / ".config" / "fleet-v2" / "node.token"
+    try:
+        if tok_path.is_file():
+            return tok_path.read_text(encoding="utf-8").strip()
+    except OSError:
+        pass
+    return ""
+
+
 def _http_json(
     base: str,
     path: str,
@@ -51,7 +71,10 @@ def _http_json(
     timeout: float = 120.0,
 ) -> tuple[int, dict[str, Any]]:
     data = None
-    headers = {"Accept": "application/json"}
+    headers = {"Accept": "application/json", "X-Fleet-Control": "1"}
+    tok = _load_token_for_remote(base)
+    if tok:
+        headers["Authorization"] = f"Bearer {tok}"
     if payload is not None:
         data = json.dumps(payload).encode("utf-8")
         headers["Content-Type"] = "application/json"

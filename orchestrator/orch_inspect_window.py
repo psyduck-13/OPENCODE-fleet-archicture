@@ -14,7 +14,7 @@ from PySide6 import QtCore as C, QtWidgets as W
 
 from mcp_server.antigravity_bridge import agy_usage, sdk_status as agy_sdk_status
 from orchestrator.app_launcher import ensure_domain_app, probe_all_domains
-from orchestrator.current_status_window import CurrentStatusWindow
+from orchestrator.pipeline_board import PipelineBoardWindow
 from orchestrator.fleet_client import (
     FleetClient,
     codex_limits,
@@ -23,6 +23,7 @@ from orchestrator.fleet_client import (
     sync_enabled_endpoints_to_opencode,
 )
 from orchestrator.orch_graph_window import OrchGraphWindow
+from orchestrator.state import atomic_write_json
 from orchestrator.ui_gauges import MasterRingGauge, RadialGauge
 
 PANEL_WIDTH = 460
@@ -145,6 +146,8 @@ class InspectNodeCard(W.QFrame):
         dot_col = "#FACC15" if stale else ("#22C55E" if online else "#64748B")
         self.dot.setStyleSheet(f"color: {dot_col}; font-size: 9px;")
 
+        active_task = str(n.get("active_task") or "").strip()
+        is_running = bool(active_task) or (bool(loaded) and bool(n.get("current_user")))
         if not online:
             self.badge.setText("OFF")
             self.badge.setStyleSheet("background: #7F1D1D; color: #FEE2E2; border-radius: 3px; padding: 1px 4px; font-size: 8.5px; font-weight: 700;")
@@ -154,12 +157,17 @@ class InspectNodeCard(W.QFrame):
         elif ollama_state != "active":
             self.badge.setText("INV")
             self.badge.setStyleSheet("background: #1E3A5F; color: #BFDBFE; border-radius: 3px; padding: 1px 4px; font-size: 8.5px; font-weight: 700;")
-        elif loaded and n.get("current_user"):
-            self.badge.setText("RUN")
+        elif is_running:
+            self.badge.setText(f"RUN:{active_task}" if active_task else "RUN")
             self.badge.setStyleSheet("background: #14532D; color: #86EFAC; border-radius: 3px; padding: 1px 4px; font-size: 8.5px; font-weight: 700;")
         else:
             self.badge.setText("IDLE")
             self.badge.setStyleSheet("background: #0F3E46; color: #67E8F9; border-radius: 3px; padding: 1px 4px; font-size: 8.5px; font-weight: 700;")
+        self.setStyleSheet(
+            "QFrame#nodeCard { background: #13281A; border: 1.5px solid #22C55E; border-radius: 8px; }"
+            if (online and enabled and not locked and is_running)
+            else ""
+        )
 
         tok_s = float(n.get("tok_s") or 0.0)
         self.tok_lbl.setText(f"{tok_s:.0f}t/s" if tok_s > 0 else "")
@@ -206,13 +214,16 @@ class OrchInspectWindow(W.QWidget):
         super().__init__(parent)
         self.client = client or FleetClient()
         self.graph_win = graph_window
+        self._open_pipeline_board_cb = None
         self._cards: dict[str, InspectNodeCard] = {}
         self._last_codex_at = 0.0
         self._codex_cache: dict[str, Any] = {}
         self._last_agy_usage_at = 0.0
         self._agy_usage_cache: dict[str, Any] = {}
+        self._poll_lock = threading.Lock()
         self._polling = False
         self._slide_anim: C.QPropertyAnimation | None = None
+        self._drag_pos: C.QPoint | None = None
 
         # Reset closed GUI domains to OFF on startup (clean state after reboot)
         try:
@@ -245,6 +256,8 @@ class OrchInspectWindow(W.QWidget):
         hdr.setSpacing(5)
         t = W.QLabel("Inspection & Setup")
         t.setStyleSheet("font-size: 12px; font-weight: 700; color: #F8FAFC;")
+        t.setCursor(C.Qt.OpenHandCursor)
+        t.setToolTip("Drag to move window")
         hdr.addWidget(t)
         self.mode_badge = W.QLabel("PLAN")
         hdr.addWidget(self.mode_badge)
@@ -267,7 +280,7 @@ class OrchInspectWindow(W.QWidget):
         hdr.addWidget(close_btn)
         root.addLayout(hdr)
 
-        # 4-Button Widget Menu: Analysis | Configure | Current-Status | Graph View
+        # 4-Button Widget Menu: Analysis | Configure | Pipeline Board | Graph View
         menu_row = W.QHBoxLayout()
         menu_row.setSpacing(5)
         self.analysis_btn = W.QPushButton("Analysis")
@@ -278,8 +291,8 @@ class OrchInspectWindow(W.QWidget):
         self.configure_btn.setCheckable(True)
         self.configure_btn.setToolTip("Show enable/disable toggles for Online & ZeroTier endpoints")
         self.configure_btn.clicked.connect(self._on_toggle_configure_mode)
-        self.status_btn = W.QPushButton("Current-Status")
-        self.status_btn.setToolTip("Open live GUI Status & Task Report window")
+        self.status_btn = W.QPushButton("Pipeline Board")
+        self.status_btn.setToolTip("Open unified Pipeline Board (Assignment, Verification Gates & Live Status)")
         self.status_btn.clicked.connect(self._on_open_current_status)
         self.graph_view_btn = W.QPushButton("Graph View")
         self.graph_view_btn.setToolTip("Show live Topology Graph (Online left ↔ OpenCode ↔ Local right)")
@@ -408,6 +421,12 @@ class OrchInspectWindow(W.QWidget):
                 self._effort_combos: dict[str, W.QComboBox] = {}
             self._effort_combos[mid] = eff_combo
             info.addWidget(eff_combo)
+            init_model = (
+                self.nvidia_model_combo.currentText() if mid == "nemotron"
+                else self.openai_model_combo.currentText() if mid == "openai"
+                else self.agy_model_combo.currentText()
+            )
+            self._sync_effort_options(mid, init_model, saved_effort="", persist_fallback=False)
             cl.addLayout(info, 1)
             ring = MasterRingGauge(accent, 42)
             cl.addWidget(ring)
@@ -454,7 +473,7 @@ class OrchInspectWindow(W.QWidget):
         ds_l.addWidget(ds_ring)
         root.addWidget(ds_card)
         self.master_widgets["deepseek"] = (ds_card, ds_sl, ds_ring)
-        self._status_win: CurrentStatusWindow | None = None
+        self._status_win: PipelineBoardWindow | None = None
 
         # Work Types / Application MCP row (single tight bar)
         drow = W.QHBoxLayout()
@@ -506,7 +525,130 @@ class OrchInspectWindow(W.QWidget):
         self._timer.setInterval(3000)
         self._timer.timeout.connect(self.poll_async)
         self._timer.start()
+
+        # Fast lightweight 500ms local-state sync so Graph View animates fast tasks immediately
+        self._last_fast_sig = ""
+        self._fast_timer = C.QTimer(self)
+        self._fast_timer.setInterval(500)
+        self._fast_timer.timeout.connect(self._fast_sync_active)
+        self._fast_timer.start()
         self.poll_async()
+
+    def _sync_timers(self) -> None:
+        graph_vis = self.graph_win is not None and self.graph_win.isVisible()
+        want_poll = self.isVisible() or graph_vis
+        if want_poll:
+            if not self._timer.isActive():
+                self._timer.start()
+            if not self._fast_timer.isActive():
+                self._fast_timer.start()
+        else:
+            self._timer.stop()
+            self._fast_timer.stop()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if hasattr(self, "_timer"):
+            self._sync_timers()
+            self.poll_async()
+
+    def hideEvent(self, event) -> None:
+        if hasattr(self, "_timer"):
+            # Keep lightweight timers alive if Graph View is still open; otherwise pause.
+            self._sync_timers()
+        super().hideEvent(event)
+
+    def _filter_stale_active(self, active_map: dict[str, str], state: dict[str, Any]) -> dict[str, str]:
+        """Drop active_tasks entries left behind by a crashed/killed run, and enrich
+        each active task ID with its live attempt count (e.g. `t5 #3/20`) for Graph View.
+        """
+        if not active_map:
+            return active_map
+        paths: list[str] = []
+        for p in [state.get("active_plan_path")] + list(state.get("tracked_plans") or []):
+            if p and str(p) not in paths:
+                paths.append(str(p))
+        cache: dict[str, tuple[float, dict[str, tuple[str, int, int]]]] = getattr(self, "_plan_status_cache", {})
+        known: dict[str, set[str]] = {}
+        attempt_meta: dict[str, tuple[int, int]] = {}
+        for p in paths:
+            try:
+                mt = Path(p).stat().st_mtime
+            except OSError:
+                continue
+            hit = cache.get(p)
+            if hit is None or hit[0] != mt:
+                try:
+                    import json as _json
+                    from mcp_server.verify_report import default_retry_budget
+                    data = _json.loads(Path(p).read_text(encoding="utf-8"))
+                    smap = {
+                        str(t.get("id") or ""): (
+                            str(t.get("status") or "").lower(),
+                            int(t.get("attempts") or 0),
+                            int(
+                                t.get("retry_budget")
+                                if t.get("retry_budget") is not None
+                                else default_retry_budget(str(t.get("complexity") or "medium"))
+                            ),
+                        )
+                        for t in data.get("tasks", [])
+                    }
+                except Exception:
+                    continue
+                cache[p] = (mt, smap)
+                hit = cache[p]
+            for tid, (st, att, rb) in hit[1].items():
+                known.setdefault(tid, set()).add(st)
+                if st == "running" or tid not in attempt_meta:
+                    attempt_meta[tid] = (att, rb)
+        self._plan_status_cache = cache
+        out: dict[str, str] = {}
+        for k, v in active_map.items():
+            tids = [x.strip() for x in v.split(",") if x.strip()]
+            if any((tid not in known) or ("running" in known[tid]) for tid in tids):
+                fmt_parts: list[str] = []
+                for tid in tids:
+                    att, rb = attempt_meta.get(tid, (0, 0))
+                    if att > 0 and rb > 0:
+                        fmt_parts.append(f"{tid} #{att}/{rb}")
+                    elif att > 0:
+                        fmt_parts.append(f"{tid} #{att}")
+                    else:
+                        fmt_parts.append(tid)
+                out[k] = ",".join(fmt_parts)
+        return out
+
+    def _fast_sync_active(self) -> None:
+        if not self._last_snap or "state" not in self._last_snap:
+            return
+        try:
+            st = self.client.store.read()
+        except Exception:
+            return
+        ap = str(st.get("active_plan_path") or "")
+        ap_mt = 0.0
+        if ap:
+            try:
+                ap_mt = Path(ap).stat().st_mtime
+            except OSError:
+                pass
+        ns_path = Path.home() / ".config" / "fleet-v2" / "node_stats.json"
+        ns_mt = 0.0
+        try:
+            ns_mt = ns_path.stat().st_mtime
+        except OSError:
+            pass
+        sig = (
+            f"{st.get('active_tasks')}|{st.get('active_mode')}|"
+            f"{st.get('enabled_online_endpoints')}|{st.get('enabled_nodes')}|"
+            f"{st.get('selected_models')}|{st.get('selected_efforts')}|{ap_mt}|{ns_mt}"
+        )
+        if sig == self._last_fast_sig:
+            return
+        self._last_fast_sig = sig
+        self._last_snap["state"] = st
+        self.apply_snapshot(self._last_snap)
 
     def _anchor_pos(self) -> C.QPoint:
         if self.graph_win is not None and self.graph_win.isVisible():
@@ -689,7 +831,6 @@ class OrchInspectWindow(W.QWidget):
             flag = Path.home() / ".config" / "fleet-v2" / "abort.flag"
             flag.parent.mkdir(parents=True, exist_ok=True)
             flag.write_text(str(time.time()), encoding="utf-8")
-            subprocess.run(["pkill", "-TERM", "-f", "mcp_server/server.py"], capture_output=True, timeout=3)
             rel = 0
             for n in self.client.get_all_nodes(timeout=1.5):
                 if n.get("online") and n.get("agent_online"):
@@ -700,7 +841,7 @@ class OrchInspectWindow(W.QWidget):
                         pass
             time.sleep(0.5)
             flag.unlink(missing_ok=True)
-            self._feedback_ready.emit(f"Stopped active run · released {rel} node(s)", True)
+            self._feedback_ready.emit(f"Signaled abort · released {rel} node(s)", True)
             self.poll_async()
 
         threading.Thread(target=_work, daemon=True).start()
@@ -717,12 +858,15 @@ class OrchInspectWindow(W.QWidget):
             self.apply_snapshot(snap)
 
     def poll_async(self) -> None:
-        if self._polling:
-            return
-        self._polling = True
-        now = time.monotonic()
-        need_codex = (now - self._last_codex_at) >= 60.0 or not self._codex_cache
-        need_agy_u = (now - self._last_agy_usage_at) >= 60.0 or not self._agy_usage_cache
+        with self._poll_lock:
+            if self._polling:
+                return
+            self._polling = True
+            now = time.monotonic()
+            need_codex = (now - self._last_codex_at) >= 60.0 or not self._codex_cache
+            need_agy_u = (now - self._last_agy_usage_at) >= 60.0 or not self._agy_usage_cache
+            codex_snap = dict(self._codex_cache)
+            agy_snap = dict(self._agy_usage_cache)
         parts = {"base", "nodes"}
         if need_codex:
             parts.add("codex")
@@ -743,8 +887,8 @@ class OrchInspectWindow(W.QWidget):
                     "all_masters": all_masters,
                     "domains": domains,
                     "antigravity": agy_st,
-                    "codex": self._codex_cache,
-                    "agy_usage": self._agy_usage_cache,
+                    "codex": codex_snap,
+                    "agy_usage": agy_snap,
                 })
             except Exception:
                 self._partial_ready.emit("base", {})
@@ -756,27 +900,34 @@ class OrchInspectWindow(W.QWidget):
             except Exception:
                 self._partial_ready.emit("nodes", self._last_snap.get("nodes") or [])
             finally:
-                self._polling = False
+                with self._poll_lock:
+                    self._polling = False
 
         def _fetch_agy_usage() -> None:
             try:
                 au = agy_usage()
-                if au:
-                    self._agy_usage_cache = au
-                self._last_agy_usage_at = time.monotonic()
+                with self._poll_lock:
+                    if au:
+                        self._agy_usage_cache = au
+                    self._last_agy_usage_at = time.monotonic()
+                    out_au = dict(self._agy_usage_cache)
             except Exception:
-                pass
-            self._partial_ready.emit("agy_usage", self._agy_usage_cache)
+                with self._poll_lock:
+                    out_au = dict(self._agy_usage_cache)
+            self._partial_ready.emit("agy_usage", out_au)
 
         def _fetch_codex() -> None:
             try:
                 cx = codex_limits()
-                if cx:
-                    self._codex_cache = cx
-                self._last_codex_at = time.monotonic()
+                with self._poll_lock:
+                    if cx:
+                        self._codex_cache = cx
+                    self._last_codex_at = time.monotonic()
+                    out_cx = dict(self._codex_cache)
             except Exception:
-                pass
-            self._partial_ready.emit("codex", self._codex_cache)
+                with self._poll_lock:
+                    out_cx = dict(self._codex_cache)
+            self._partial_ready.emit("codex", out_cx)
 
         threading.Thread(target=_fetch_base, daemon=True).start()
         threading.Thread(target=_fetch_nodes, daemon=True).start()
@@ -812,12 +963,17 @@ class OrchInspectWindow(W.QWidget):
                 self._style_orch_toggle(tbtn, en)
             acc = accents[key]
             m_info = by_id.get(key) or {}
-            is_live_active = bool((m_info.get("live_usage") or {}).get("active"))
+            active_tasks_map = state.get("active_tasks") or {}
+            active_task_for_key = str(active_tasks_map.get(key) or "")
+            is_live_active = bool((m_info.get("live_usage") or {}).get("active")) or bool(active_task_for_key)
             if key == "antigravity":
-                is_live_active = bool((state.get("active_tasks") or {}).get("antigravity"))
+                is_live_active = bool(active_task_for_key)
             border_col = acc if (is_live_active and en) else ("#223042" if en else "#1E293B")
             bg_col = "#16263A" if (is_live_active and en) else "#131C27"
-            card.setStyleSheet(f"QFrame#card {{ background: {bg_col}; border: 1.5px solid {border_col}; border-radius: 8px; }}")
+            qss = f"QFrame#card {{ background: {bg_col}; border: 1.5px solid {border_col}; border-radius: 8px; }}"
+            if card.property("_last_qss") != qss:
+                card.setProperty("_last_qss", qss)
+                card.setStyleSheet(qss)
             if key == "antigravity":
                 is_ok = bool(agy.get("available"))
                 active_agy = str((state.get("active_tasks") or {}).get("antigravity") or "")
@@ -828,6 +984,12 @@ class OrchInspectWindow(W.QWidget):
                     if idx >= 0:
                         self.agy_model_combo.setCurrentIndex(idx)
                     self.agy_model_combo.blockSignals(False)
+                self._sync_effort_options(
+                    "antigravity",
+                    sel_agy,
+                    saved_effort=str((state.get("selected_efforts") or {}).get("antigravity") or ""),
+                    persist_fallback=True,
+                )
                 au = snap.get("agy_usage") or {}
                 if active_agy:
                     sl.setText(f"RUN: {active_agy}")
@@ -867,21 +1029,30 @@ class OrchInspectWindow(W.QWidget):
                         self.openai_model_combo.setCurrentIndex(idx)
                     self.openai_model_combo.blockSignals(False)
             if hasattr(self, "_effort_combos") and key in self._effort_combos:
-                ec = self._effort_combos[key]
-                sel_ef = str((state.get("selected_efforts") or {}).get(key) or "default")
-                if ec.currentText() != sel_ef:
-                    ec.blockSignals(True)
-                    idx = ec.findText(sel_ef)
-                    if idx >= 0:
-                        ec.setCurrentIndex(idx)
-                    ec.blockSignals(False)
+                cur_m = (
+                    self.nvidia_model_combo.currentText() if (key == "nemotron" and hasattr(self, "nvidia_model_combo"))
+                    else self.openai_model_combo.currentText() if (key == "openai" and hasattr(self, "openai_model_combo"))
+                    else ""
+                )
+                self._sync_effort_options(
+                    key,
+                    cur_m,
+                    saved_effort=str((state.get("selected_efforts") or {}).get(key) or ""),
+                    persist_fallback=True,
+                )
             if key == "openai" and "5h_avail" in cx:
                 avail = float(cx.get("5h_avail", 0))
-                sl.setText(f"Wk {cx.get('week_avail', '—')}%")
-                ring.set_data(avail, f"{avail:.0f}%", "5h", acc, active=is_live_active and en)
+                sl.setText(f"RUN: {active_task_for_key}" if active_task_for_key else f"Wk {cx.get('week_avail', '—')}%")
+                ring.set_data(avail, "RUN" if active_task_for_key else f"{avail:.0f}%", "5h", "#22C55E" if active_task_for_key else acc, active=is_live_active and en)
             else:
-                sl.setText(f"{live.get('total_requests', 0)} req")
-                ring.set_data(min(100.0, rate / 2.0), f"{rate:.0f}" if rate else "—", "t/s" if rate else "", acc, active=bool(live.get("active")) and en)
+                sl.setText(f"RUN: {active_task_for_key}" if active_task_for_key else f"{live.get('total_requests', 0)} req")
+                ring.set_data(
+                    100.0 if active_task_for_key else min(100.0, rate / 2.0),
+                    "RUN" if active_task_for_key else (f"{rate:.0f}" if rate else "—"),
+                    "" if active_task_for_key else ("t/s" if rate else ""),
+                    "#22C55E" if active_task_for_key else acc,
+                    active=is_live_active and en,
+                )
 
         for d in (snap.get("domains") or []):
             did = str(d.get("id") or "")
@@ -898,7 +1069,27 @@ class OrchInspectWindow(W.QWidget):
 
         self._style_mode_btns(mode, str(state.get("next_mode_hint") or ""))
 
-        nodes = list(snap.get("nodes") or [])
+        from orchestrator.state import load_json_safe
+        node_stats = load_json_safe(Path.home() / ".config" / "fleet-v2" / "node_stats.json", {})
+        if not isinstance(node_stats, dict):
+            node_stats = {}
+
+        active_tasks_map = self._filter_stale_active(
+            {str(k).lower(): str(v) for k, v in (state.get("active_tasks") or {}).items() if v},
+            state,
+        )
+        nodes = [dict(n) for n in (snap.get("nodes") or [])]
+        for n in nodes:
+            nid_l = str(n.get("id") or "").lower()
+            nname_l = str(n.get("name") or "").lower()
+            nip_l = str(n.get("ip") or "").lower()
+            n["active_task"] = active_tasks_map.get(nid_l) or active_tasks_map.get(nname_l) or active_tasks_map.get(nip_l) or ""
+            ns_entry = node_stats.get(str(n.get("id") or "")) or node_stats.get(nid_l) or {}
+            if isinstance(ns_entry, dict):
+                if float(ns_entry.get("tok_s") or 0.0) > 0:
+                    n["tok_s"] = float(ns_entry["tok_s"])
+                if int(ns_entry.get("completion_tokens") or 0) > 0:
+                    n["tokens"] = int(ns_entry["completion_tokens"])
         nodes.sort(key=lambda n: (0 if n.get("enabled_by_user") else 1, 0 if n.get("online") else 1, str(n.get("name") or n.get("id")).lower()))
         for idx, n in enumerate(nodes):
             nid = str(n["id"])
@@ -909,16 +1100,59 @@ class OrchInspectWindow(W.QWidget):
             self.nodes_grid.addWidget(card, idx // 2, idx % 2)
 
         if self.graph_win is not None:
-            masters_for_graph = list(snap.get("all_masters") or [])
-            active_agy = str((state.get("active_tasks") or {}).get("antigravity") or "")
-            masters_for_graph = [m for m in masters_for_graph if m.get("id") != "antigravity"]
+            sel_models = state.get("selected_models") or {}
+            sel_efforts = state.get("selected_efforts") or {}
+            default_models = {
+                "nemotron": "nvidia/nemotron-3.5-lightning-30b-a3b",
+                "openai": "gpt-6.2-sol",
+                "antigravity": "default (agy)",
+            }
+            masters_for_graph: list[dict[str, Any]] = []
+            for m in (snap.get("all_masters") or []):
+                mid_k = str(m.get("id") or "").lower()
+                if mid_k == "antigravity":
+                    continue
+                m_copy = dict(m)
+                lu = dict(m_copy.get("live_usage") or {})
+                lu["enabled"] = bool(en_online.get(mid_k, True))
+                lu["model"] = str(sel_models.get(mid_k) or default_models.get(mid_k) or "")
+                lu["effort"] = str(sel_efforts.get(mid_k) or "default")
+                ns_m = node_stats.get(mid_k) or {}
+                if isinstance(ns_m, dict):
+                    if float(ns_m.get("tok_s") or 0.0) > 0 and float(lu.get("rate") or 0.0) <= 0:
+                        lu["rate"] = float(ns_m["tok_s"])
+                    elif float(ns_m.get("tok_s") or 0.0) > 0 and (active_tasks_map.get(mid_k) or ""):
+                        lu["rate"] = float(ns_m["tok_s"])
+                    if int(ns_m.get("completion_tokens") or 0) > 0:
+                        lu["tokens"] = int(ns_m["completion_tokens"])
+                atask = active_tasks_map.get(mid_k) or ""
+                if atask and lu["enabled"]:
+                    lu["active"] = True
+                    lu["task"] = atask
+                elif not lu["enabled"]:
+                    lu["active"] = False
+                    lu["task"] = ""
+                m_copy["live_usage"] = lu
+                masters_for_graph.append(m_copy)
+            agy_en = bool(en_online.get("antigravity", True))
+            active_agy = (active_tasks_map.get("antigravity") or "") if agy_en else ""
+            ns_agy = node_stats.get("antigravity") or {}
             masters_for_graph.append({
                 "id": "antigravity",
                 "label": "Antigravity",
-                "live_usage": {"active": bool(active_agy), "task": active_agy},
+                "live_usage": {
+                    "enabled": agy_en,
+                    "active": bool(active_agy),
+                    "task": active_agy,
+                    "rate": float(ns_agy.get("tok_s") or 0.0) if isinstance(ns_agy, dict) else 0.0,
+                    "tokens": int(ns_agy.get("completion_tokens") or 0) if isinstance(ns_agy, dict) else 0,
+                    "model": str(sel_models.get("antigravity") or default_models["antigravity"]),
+                    "effort": str(sel_efforts.get("antigravity") or "default"),
+                },
             })
             self.graph_win.update_state(mid, mode, masters_for_graph, nodes)
-        self.adjustSize()
+        if self.isVisible():
+            self.adjustSize()
 
     def _style_mode_btns(self, mode_upper: str, next_hint: str) -> None:
         base_labels = {"plan": "Plan", "execute": "Execute", "analyze": "Analyze"}
@@ -1002,9 +1236,63 @@ class OrchInspectWindow(W.QWidget):
         self._show_feedback(msg if ok else f"Sync error: {msg}", ok=ok)
         self.poll_async()
 
+    def _sync_effort_options(
+        self,
+        endpoint_id: str,
+        model_name: str,
+        saved_effort: str | None = None,
+        persist_fallback: bool = True,
+    ) -> None:
+        """Rebuild an online endpoint's effort dropdown to only show options supported by `model_name`."""
+        from orchestrator.state import sanitize_effort_for_model, supported_efforts_for_model
+
+        ec = getattr(self, "_effort_combos", {}).get(endpoint_id)
+        if ec is None:
+            return
+        valid = supported_efforts_for_model(endpoint_id, model_name)
+        if not valid:
+            valid = ["default"]
+
+        cur_items = [ec.itemText(i) for i in range(ec.count())]
+        cur_eff_raw = (
+            saved_effort
+            if saved_effort is not None
+            else ("" if ec.currentText().strip().lower() == "default" else ec.currentText().strip().lower())
+        )
+        sanitized = sanitize_effort_for_model(endpoint_id, model_name, cur_eff_raw)
+        target_label = sanitized if (sanitized and sanitized in valid) else valid[0]
+
+        ec.blockSignals(True)
+        if cur_items != valid:
+            ec.clear()
+            ec.addItems(valid)
+        idx = ec.findText(target_label)
+        if idx >= 0 and ec.currentIndex() != idx:
+            ec.setCurrentIndex(idx)
+        ec.blockSignals(False)
+
+        locked = len(valid) <= 1
+        ec.setEnabled(not locked)
+        if locked:
+            if endpoint_id == "antigravity" and any(
+                model_name.strip().lower().endswith(f"-{lvl}") for lvl in ("low", "medium", "high", "xhigh", "max")
+            ):
+                ec.setToolTip(f"Effort is baked into '{model_name}' — no separate --effort flag allowed")
+            else:
+                ec.setToolTip(f"'{model_name}' supports default reasoning only (no extra effort variants)")
+        else:
+            ec.setToolTip(f"Supported reasoning effort for {model_name}: {', '.join(valid)}")
+
+        if persist_fallback and cur_eff_raw and cur_eff_raw != "default" and sanitized != cur_eff_raw:
+            try:
+                self.client.store.set_endpoint_effort(endpoint_id, sanitized)
+            except Exception:
+                pass
+
     def _on_agy_model_changed(self, text: str) -> None:
         val = "" if text.startswith("default") else text.strip()
         self.client.store.set_node_model("antigravity", val)
+        self._sync_effort_options("antigravity", text.strip(), persist_fallback=True)
         self._show_feedback(f"Antigravity model -> {val or 'agy default'}", ok=True)
 
     def _on_nvidia_model_changed(self, text: str) -> None:
@@ -1012,6 +1300,7 @@ class OrchInspectWindow(W.QWidget):
         if not val:
             return
         self.client.store.set_node_model("nemotron", val)
+        self._sync_effort_options("nemotron", val, persist_fallback=True)
         # Keep config/masters.json & opencode.json in sync
         try:
             import json
@@ -1020,15 +1309,14 @@ class OrchInspectWindow(W.QWidget):
                 mcfg = json.loads(mp.read_text(encoding="utf-8"))
                 if isinstance(mcfg.get("masters", {}).get("nemotron"), dict):
                     mcfg["masters"]["nemotron"]["model"] = val
-                    mp.write_text(json.dumps(mcfg, indent=2) + "\n", encoding="utf-8")
+                    atomic_write_json(mp, mcfg)
             oc = Path.home() / ".config" / "opencode" / "opencode.json"
             if oc.is_file():
                 ocfg = json.loads(oc.read_text(encoding="utf-8"))
                 if str(ocfg.get("model") or "").startswith("nvidia/"):
-                    ocfg["model"] = f"nvidia/{val}"
-                    tmp = oc.with_suffix(".json.tmp")
-                    tmp.write_text(json.dumps(ocfg, indent=2) + "\n", encoding="utf-8")
-                    tmp.replace(oc)
+                    full_ref = val if val.startswith("nvidia/") else f"nvidia/{val}"
+                    ocfg["model"] = full_ref
+                    atomic_write_json(oc, ocfg)
         except Exception as exc:
             self._show_feedback(f"NVIDIA sync error: {exc}", ok=False)
             return
@@ -1039,6 +1327,7 @@ class OrchInspectWindow(W.QWidget):
         if not val:
             return
         self.client.store.set_node_model("openai", val)
+        self._sync_effort_options("openai", val, persist_fallback=True)
         try:
             import json
             mp = Path(__file__).resolve().parent.parent / "config" / "masters.json"
@@ -1046,15 +1335,14 @@ class OrchInspectWindow(W.QWidget):
                 mcfg = json.loads(mp.read_text(encoding="utf-8"))
                 if isinstance(mcfg.get("masters", {}).get("openai"), dict):
                     mcfg["masters"]["openai"]["model"] = val
-                    mp.write_text(json.dumps(mcfg, indent=2) + "\n", encoding="utf-8")
+                    atomic_write_json(mp, mcfg)
             oc = Path.home() / ".config" / "opencode" / "opencode.json"
             if oc.is_file():
                 ocfg = json.loads(oc.read_text(encoding="utf-8"))
                 if str(ocfg.get("model") or "").startswith("openai/"):
-                    ocfg["model"] = f"openai/{val}"
-                    tmp = oc.with_suffix(".json.tmp")
-                    tmp.write_text(json.dumps(ocfg, indent=2) + "\n", encoding="utf-8")
-                    tmp.replace(oc)
+                    full_ref = val if val.startswith("openai/") else f"openai/{val}"
+                    ocfg["model"] = full_ref
+                    atomic_write_json(oc, ocfg)
         except Exception as exc:
             self._show_feedback(f"OpenAI sync error: {exc}", ok=False)
             return
@@ -1115,9 +1403,14 @@ class OrchInspectWindow(W.QWidget):
         threading.Thread(target=_work, daemon=True).start()
 
     def _on_open_current_status(self) -> None:
+        cb = getattr(self, "_open_pipeline_board_cb", None)
+        if callable(cb):
+            cb()
+            return
         if self._status_win is None:
-            self._status_win = CurrentStatusWindow(store=self.client.store)
-        self._status_win.refresh()
+            self._status_win = PipelineBoardWindow(store=self.client.store, client=self.client)
+        else:
+            self._status_win.refresh(force=True)
         self._status_win.show()
         self._status_win.raise_()
         self._status_win.activateWindow()
@@ -1128,6 +1421,45 @@ class OrchInspectWindow(W.QWidget):
         if self.graph_win.isVisible():
             self.graph_win.hide()
         else:
+            # Snap Graph View directly above Inspection & Setup so they open grouped
+            self.graph_win.adjustSize()
+            gx = self.x()
+            gy = self.y() - self.graph_win.height() + 2
+            self._syncing_pos = True
+            try:
+                setattr(self.graph_win, "_syncing_pos", True)
+                self.graph_win.move(gx, gy)
+            finally:
+                setattr(self.graph_win, "_syncing_pos", False)
+                self._syncing_pos = False
             self.graph_win.show()
             self.graph_win.raise_()
             self.graph_win.activateWindow()
+
+    def moveEvent(self, event: G.QMoveEvent) -> None:
+        super().moveEvent(event)
+        if getattr(self, "_syncing_pos", False):
+            return
+        if self.graph_win is not None and self.graph_win.isVisible():
+            self._syncing_pos = True
+            try:
+                setattr(self.graph_win, "_syncing_pos", True)
+                self.graph_win.move(self.x(), self.y() - self.graph_win.height() + 2)
+            finally:
+                setattr(self.graph_win, "_syncing_pos", False)
+                self._syncing_pos = False
+
+    def mousePressEvent(self, event: G.QMouseEvent) -> None:
+        if event.button() == C.Qt.LeftButton:
+            if W.QApplication.platformName() == "wayland":
+                wh = self.windowHandle()
+                if wh and wh.startSystemMove():
+                    return
+            self._drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+
+    def mouseMoveEvent(self, event: G.QMouseEvent) -> None:
+        if self._drag_pos is not None and event.buttons() & C.Qt.LeftButton:
+            self.move(event.globalPosition().toPoint() - self._drag_pos)
+
+    def mouseReleaseEvent(self, _event: G.QMouseEvent) -> None:
+        self._drag_pos = None

@@ -40,7 +40,7 @@ from mcp_server.executor import (
     extract_files,
 )
 from mcp_server.history_log import get_history_summary, recommend_endpoints, record_outcome
-from mcp_server.planner import PlanStore, compute_phase_gate_status, compute_task_waves
+from mcp_server.planner import PlanOverwriteGuardError, PlanStore, compute_phase_gate_status, compute_plan_counts, compute_task_waves
 from mcp_server.status_report import render_status_markdown, write_status_report
 
 
@@ -124,6 +124,11 @@ TOOLS: list[dict[str, Any]] = [
                             "verify_cmd": {"type": "string"},
                         },
                     },
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": ["guard", "merge", "overwrite"],
+                    "description": "Default 'guard' refuses to wipe an existing plan with progress; use 'merge' to keep untouched passed tasks or 'overwrite' (auto-backups to .fleet/revisions/).",
                 },
                 "checklist": {
                     "type": "array",
@@ -281,6 +286,97 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {"workspace_dir": {"type": "string"}},
         },
     },
+    {
+        "name": "fleet_analyze_plan",
+        "description": "Planning Analysis Mode: compare `.fleet/plan.json` and the problem statement against the live Fleet Capability Manifest (installed CLI tools, enabled MCP domains, online endpoints, and per-skill CAPABILITIES.json CAN/CANNOT specs). Writes `.fleet/PLAN_ANALYSIS.md` and optionally auto-assigns optimal endpoints.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "workspace_dir": {"type": "string"},
+                "endpoint_id": {"type": "string"},
+                "use_llm": {"type": "boolean"},
+                "auto_apply_refinements": {"type": "boolean"},
+            },
+        },
+    },
+    {
+        "name": "fleet_raise_issue",
+        "description": "Raise a structured blocker/request Issue in `.fleet/issues.json` for a task (missing datasheet/reference file, missing step/dependency, ambiguous prompt, disabled tool/MCP, or fatal conflict) so the user can resolve it without burning retries or triggering unnecessary replans.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "workspace_dir": {"type": "string"},
+                "task_id": {"type": "string"},
+                "type": {"type": "string"},
+                "title": {"type": "string"},
+                "needed": {"type": "string"},
+                "severity": {"type": "string", "enum": ["blocker", "warning"]},
+                "source": {"type": "string"},
+                "default_suggestion": {"type": "string"},
+                "evidence": {"type": "string"},
+            },
+            "required": ["task_id", "type", "title", "needed"],
+        },
+    },
+    {
+        "name": "fleet_resolve_issue",
+        "description": "Resolve an open Issue in `.fleet/issues.json` with user-provided data, attached reference files, or `accept_default: true`, and optionally resume the paused task without discarding prior partial work.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "workspace_dir": {"type": "string"},
+                "issue_id": {"type": "string"},
+                "resolution": {"type": "string"},
+                "attached_files": {"type": "array", "items": {"type": "string"}},
+                "accept_default": {"type": "boolean"},
+                "resume_task": {"type": "boolean"},
+            },
+            "required": ["issue_id"],
+        },
+    },
+    {
+        "name": "fleet_update_plan",
+        "description": "Non-destructively update `.fleet/plan.json` via delta ops (`add`, `edit`, `discard`, `replace`, `split`). Auto-snapshots previous state to `.fleet/revisions/rev_XXXX.json`. Edited passed/attempted tasks reset to `redo` while downstream passed dependents get a soft `needs_review` flag; discarded/superseded/split tasks stay visible as lineage history.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["operations"],
+            "properties": {
+                "workspace_dir": {"type": "string"},
+                "summary": {"type": "string"},
+                "operations": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "required": ["op"],
+                        "properties": {
+                            "op": {"type": "string", "enum": ["add", "edit", "discard", "replace", "split"]},
+                            "task_id": {"type": "string"},
+                            "after_task_id": {"type": "string"},
+                            "reason": {"type": "string"},
+                            "task": {"type": "object"},
+                            "changes": {"type": "object"},
+                            "new_tasks": {"type": "array", "items": {"type": "object"}},
+                            "subtasks": {"type": "array", "items": {"type": "object"}},
+                            "rewire_to": {"type": "array", "items": {"type": "string"}},
+                        },
+                    },
+                },
+            },
+        },
+    },
+    {
+        "name": "fleet_plan_revisions",
+        "description": "List or restore immutable plan snapshots from `.fleet/revisions/`. Restoring automatically backs up the current plan first.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["action"],
+            "properties": {
+                "workspace_dir": {"type": "string"},
+                "action": {"type": "string", "enum": ["list", "restore"]},
+                "rev": {"type": "integer", "minimum": 1},
+            },
+        },
+    },
 ]
 
 
@@ -313,13 +409,18 @@ def _dispatch_openai_peer(
     endpoint_id: str,
     ws: str,
     store: FleetStateStore | None = None,
+    abort_evt: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Execute a task STRICTLY on the assigned cloud/peer endpoint.
 
     Uses direct HTTP `/chat/completions` when `base_url` + `api_key` are configured
     (e.g. local DeepSeek DGX proxy), and falls back to `opencode run -m <provider>/<model>`
     for OpenCode OAuth-backed providers (NVIDIA, OpenAI) — never redirecting to another endpoint.
+    Streams live thinking/reasoning into `.fleet/thinking/<task_id>.log` when available.
     """
+    from mcp_server.verify_report import append_thinking
+
+    tid = str(task.get("id") or "task")
     masters_cfg = load_masters_config().get("masters", {})
     info = masters_cfg.get(endpoint_id) or {}
     base_url = str(info.get("base_url") or "").rstrip("/")
@@ -348,9 +449,11 @@ def _dispatch_openai_peer(
         return {"status": "error", "model": model, "transport": "none", "error": str(exc)}
 
     blobs = _build_context_blobs(workspace, clean_targets, clean_context)
+    from mcp_server.issues import WORKER_ISSUE_PROMPT_INSTRUCTIONS
     sys_msg = (
         "You are a precise software engineering peer. Output ONLY complete file contents using:\n"
-        "===FILE: relative/path===\n<content>\n===END_FILE==="
+        "===FILE: relative/path===\n<content>\n===END_FILE===\n\n"
+        + WORKER_ISSUE_PROMPT_INSTRUCTIONS
     )
     user_msg = (
         f"TASK:\n{task.get('instruction', '')}\n\n"
@@ -365,7 +468,7 @@ def _dispatch_openai_peer(
             "model": model,
             "messages": [{"role": "system", "content": sys_msg}, {"role": "user", "content": user_msg}],
             "temperature": 0.15,
-            "stream": False,
+            "stream": True,
         }).encode("utf-8")
         req = urllib.request.Request(
             f"{base_url}/chat/completions",
@@ -374,11 +477,104 @@ def _dispatch_openai_peer(
             method="POST",
         )
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        from mcp_server.executor import _record_node_tok_s
+        content_parts: list[str] = []
+        in_think = False
+        t_http0 = time.monotonic()
+        last_stat_ts = t_http0
+        streamed_chars = 0
+        reasoning_chars = 0
+        finish_reason = ""
+        comp_toks = 0
+        line_buf = ""
+        last_line_norm = ""
+        same_line_streak = 0
         try:
-            with opener.open(req, timeout=120) as resp:
-                data = json.loads(resp.read().decode("utf-8", errors="replace"))
-            choices = data.get("choices") or []
-            raw = str((choices[0].get("message") or {}).get("content", "")) if choices else ""
+            with opener.open(req, timeout=180) as resp:
+                for raw_line in resp:
+                    if abort_evt is not None and abort_evt.is_set():
+                        append_thinking(workspace, tid, "\n[Abort requested by user — exiting stream gracefully]\n")
+                        return {"status": "aborted", "model": model, "transport": "http", "error": "Aborted by user"}
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line:
+                        continue
+                    if line.startswith("data:"):
+                        line = line[5:].strip()
+                    if line == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(line)
+                    except Exception:
+                        continue
+                    usage = chunk.get("usage") or {}
+                    if usage.get("completion_tokens"):
+                        comp_toks = int(usage["completion_tokens"])
+                    choices = chunk.get("choices") or []
+                    if not choices:
+                        continue
+                    fr = choices[0].get("finish_reason")
+                    if fr:
+                        finish_reason = str(fr).lower()
+                    delta = choices[0].get("delta") or choices[0].get("message") or {}
+                    rc = delta.get("reasoning_content") or delta.get("reasoning") or ""
+                    if rc:
+                        rc_s = str(rc)
+                        streamed_chars += len(rc_s)
+                        reasoning_chars += len(rc_s)
+                        append_thinking(workspace, tid, rc_s)
+                        line_buf += rc_s
+                    c = delta.get("content") or ""
+                    if c:
+                        c_str = str(c)
+                        content_parts.append(c_str)
+                        streamed_chars += len(c_str)
+                        line_buf += c_str
+                        if "<think>" in c_str:
+                            in_think = True
+                        if in_think:
+                            reasoning_chars += len(c_str)
+                            append_thinking(workspace, tid, c_str)
+                        if "</think>" in c_str:
+                            in_think = False
+                    # Repetition-loop circuit breaker (matches executor.py)
+                    while "\n" in line_buf:
+                        fln, line_buf = line_buf.split("\n", 1)
+                        norm = fln.strip()
+                        if len(norm) >= 8:
+                            if norm == last_line_norm:
+                                same_line_streak += 1
+                                if same_line_streak >= 8:
+                                    append_thinking(workspace, tid, f"\n[Repetition loop detected (×{same_line_streak}): {norm[:80]} — breaking stream early]\n")
+                                    return {"status": "error", "model": model, "transport": "http", "error": f"Model entered repetition loop ({norm[:80]}) — terminated early"}
+                            else:
+                                last_line_norm = norm
+                                same_line_streak = 1
+                    if len(line_buf) > 4096:
+                        line_buf = line_buf[-1024:]
+                    now_m = time.monotonic()
+                    if streamed_chars > 0 and (now_m - last_stat_ts) >= 1.2:
+                        _record_node_tok_s(endpoint_id, model, max(comp_toks, max(1, streamed_chars // 4)), max(0.05, now_m - t_http0))
+                        last_stat_ts = now_m
+            raw = "".join(content_parts)
+            final_toks = max(comp_toks, max(1, streamed_chars // 4)) if streamed_chars > 0 else comp_toks
+            if final_toks > 0:
+                _record_node_tok_s(endpoint_id, model, final_toks, max(0.05, time.monotonic() - t_http0))
+            if finish_reason == "length" and "===FILE:" not in raw and reasoning_chars >= 4000:
+                from mcp_server.executor import assess_context_truncation
+                ctx_info = assess_context_truncation(workspace, clean_targets, clean_context)
+                ctx_note = (
+                    f" (context truncated/dropped: {', '.join(ctx_info['truncated_files'] + ctx_info['dropped_files'])})"
+                    if ctx_info["truncated"] else ""
+                )
+                return {
+                    "status": "reasoning_exhausted",
+                    "model": model,
+                    "transport": "http",
+                    "error": (
+                        f"REASONING_BUDGET_EXHAUSTED: finish_reason=length after {reasoning_chars} chars of thinking "
+                        f"with zero ===FILE: blocks{ctx_note}"
+                    ),
+                }
         except Exception as exc:
             return {"status": "error", "model": model, "transport": "http", "error": f"{type(exc).__name__}: {exc}"}
     else:
@@ -392,49 +588,228 @@ def _dispatch_openai_peer(
             }
         # Some providers (e.g. NVIDIA) use namespaced model IDs like "nvidia/nemotron-..."
         # so OpenCode expects "<provider>/<model>" -> "nvidia/nvidia/nemotron-...".
+        from orchestrator.state import sanitize_effort_for_model
+
         if model.startswith("opencode/") or model.startswith(f"{provider}/{provider}/"):
-            model_ref = model
+            base_model_ref = model
         else:
-            model_ref = f"{provider}/{model}"
-        if effort:
-            model_ref = f"{model_ref}#{effort}"
+            base_model_ref = f"{provider}/{model}"
+        safe_effort = sanitize_effort_for_model(endpoint_id, model, effort)
+        model_ref = f"{base_model_ref}#{safe_effort}" if safe_effort else base_model_ref
         transport = "opencode-cli"
-        prompt = f"{sys_msg}\n\n{user_msg}"
+        from mcp_server.issues import FATAL_TYPES, WORKER_ISSUE_PROMPT_INSTRUCTIONS, parse_issue_block
+
+        prompt = (
+            f"{sys_msg}\nYou may either output complete ===FILE: relative/path=== ... ===END_FILE=== blocks "
+            f"OR write/update the target files directly on disk.\n\n"
+            f"{WORKER_ISSUE_PROMPT_INSTRUCTIONS}\n\n{user_msg}"
+        )
         try:
-            proc = subprocess.run(
-                [oc_bin, "run", "-m", model_ref, "--archived", "--format", "default", prompt],
-                cwd=str(workspace),
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=180,
-            )
-            if proc.returncode != 0 and not (proc.stdout or "").strip():
-                err_txt = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()[:300]
+            from mcp_server.executor import _record_node_tok_s
+            from mcp_server.verify_report import stream_subprocess_lines
+
+            def _run_opencode_once(mref: str) -> tuple[str, str, int, bool, bool]:
+                append_thinking(workspace, tid, f"[{mref}] Invoking via opencode run...\n")
+                proc = subprocess.Popen(
+                    [oc_bin, "run", "--standalone", "-m", mref, "--archived", "--format", "default", prompt],
+                    cwd=str(workspace),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=False,
+                )
+                t_oc0 = time.monotonic()
+                oc_stat = {"chars": 0, "last_ts": t_oc0}
+
+                def _on_oc_line(ln: str) -> None:
+                    oc_stat["chars"] += len(ln)
+                    now_m = time.monotonic()
+                    if oc_stat["chars"] > 0 and (now_m - oc_stat["last_ts"]) >= 1.2:
+                        _record_node_tok_s(endpoint_id, model, max(1, oc_stat["chars"] // 4), max(0.05, now_m - t_oc0))
+                        oc_stat["last_ts"] = now_m
+                    if not ln.startswith("===FILE:") and not ln.startswith("===END_FILE==="):
+                        append_thinking(workspace, tid, ln)
+
+                out_lines, aborted, t_out = stream_subprocess_lines(
+                    proc, timeout_s=300.0, idle_timeout_s=180.0, abort_evt=abort_evt, on_line=_on_oc_line
+                )
+                if oc_stat["chars"] > 0:
+                    _record_node_tok_s(endpoint_id, model, max(1, oc_stat["chars"] // 4), max(0.05, time.monotonic() - t_oc0))
+                if aborted or t_out:
+                    return "", "", -1, aborted, t_out
+                err_bytes = proc.stderr.read() if proc.stderr else b""
+                err_str = err_bytes.decode("utf-8", errors="replace") if isinstance(err_bytes, (bytes, bytearray)) else str(err_bytes)
+                proc.wait(timeout=10)
+                return "".join(out_lines), err_str, int(proc.returncode or 0), False, False
+
+            # Snapshot target file hashes + original bytes before running agentic CLI (strictly symlink-safe)
+            import hashlib as _hashlib
+            ws_resolved = workspace.resolve()
+            pre_hashes: dict[str, str | None] = {}
+            pre_bytes: dict[str, bytes | None] = {}
+            for rel in clean_targets:
+                fp = workspace / rel
+                if fp.is_symlink():
+                    return {"status": "error", "model": model, "transport": transport, "error": f"Refusing symlink target: {rel}"}
+                if fp.is_file() and fp.resolve().is_relative_to(ws_resolved):
+                    raw_b = fp.read_bytes()
+                    pre_hashes[rel] = _hashlib.sha256(raw_b).hexdigest()
+                    pre_bytes[rel] = raw_b
+                else:
+                    pre_hashes[rel] = None
+                    pre_bytes[rel] = None
+
+            raw, err_out, rc, was_aborted, timed_out = _run_opencode_once(model_ref)
+            # Runtime safety net: if an upstream provider dropped a variant/effort, retry once without #<effort>
+            err_low = (err_out or "").lower()
+            if not was_aborted and not timed_out and rc != 0 and not raw.strip() and "#" in model_ref and ("variant unavailable" in err_low or "conflicts with --effort" in err_low):
+                append_thinking(workspace, tid, f"[Variant/effort unavailable for {model_ref} — retrying with {base_model_ref}]\n")
+                model_ref = base_model_ref
+                raw, err_out, rc, was_aborted, timed_out = _run_opencode_once(model_ref)
+
+            if was_aborted:
+                append_thinking(workspace, tid, "\n[Abort requested by user — terminated opencode run]\n")
+                return {"status": "aborted", "model": model, "transport": transport, "error": "Aborted by user"}
+            if timed_out:
+                recovered_all = bool(clean_targets)
+                for rel in clean_targets:
+                    fp = workspace / rel
+                    if fp.is_symlink() or not fp.is_file() or not fp.resolve().is_relative_to(ws_resolved) or fp.stat().st_size == 0:
+                        recovered_all = False
+                        break
+                    cur_h = _hashlib.sha256(fp.read_bytes()).hexdigest()
+                    if pre_hashes.get(rel) == cur_h:
+                        recovered_all = False
+                        break
+                if recovered_all:
+                    append_thinking(
+                        workspace,
+                        tid,
+                        f"\n[Timed out (idle >90s or >300s cap) for {model_ref} — all {len(clean_targets)} target file(s) written on disk; proceeding to verify_cmd]\n",
+                    )
+                else:
+                    append_thinking(workspace, tid, f"\n[Timed out (idle >90s or >300s cap) for {model_ref}]\n")
+                    return {"status": "error", "model": model, "transport": transport, "error": f"opencode run timed out for {model_ref}"}
+            if not timed_out and rc != 0 and not raw.strip():
+                err_txt = (err_out or raw or f"exit {rc}").strip()[:300]
                 return {"status": "error", "model": model, "transport": transport, "error": f"opencode run failed: {err_txt}"}
-            raw = proc.stdout or ""
-        except subprocess.TimeoutExpired:
-            return {"status": "error", "model": model, "transport": transport, "error": f"opencode run timed out (180s) for {model_ref}"}
         except Exception as exc:
             return {"status": "error", "model": model, "transport": transport, "error": f"{type(exc).__name__}: {exc}"}
 
     extracted = extract_files(raw, clean_targets)
-    generated = {p: extracted[p] for p in clean_targets if p in extracted}
+    generated: dict[str, str] = {}
+    # For agentic CLIs, prefer target files actually written/modified on disk over
+    # heuristic markdown-fence extraction (which can grab summary ```json examples!).
+    if transport == "opencode-cli":
+        import hashlib as _hashlib
+        for rel in clean_targets:
+            explicit_marker = f"===FILE: {rel}===" in raw or f"===FILE:{rel}===" in raw
+            if explicit_marker and rel in extracted:
+                generated[rel] = extracted[rel]
+                continue
+            fp = workspace / rel
+            if not fp.is_symlink() and fp.is_file() and fp.resolve().is_relative_to(ws_resolved) and fp.stat().st_size > 0:
+                cur_h = _hashlib.sha256(fp.read_bytes()).hexdigest()
+                if pre_hashes.get(rel) != cur_h:
+                    generated[rel] = fp.read_text(encoding="utf-8", errors="replace")
+                    continue
+            if rel in extracted:
+                generated[rel] = extracted[rel]
+    else:
+        generated = {p: extracted[p] for p in clean_targets if p in extracted}
     missing = [p for p in clean_targets if p not in generated]
+    try:
+        from mcp_server.issues import FATAL_TYPES, parse_issue_block
+        issue = parse_issue_block(raw)
+    except Exception:
+        issue = None
+        FATAL_TYPES = frozenset({"FATAL_CONFLICT"})
+    if issue is not None and (missing or not generated):
+        if generated:
+            with _get_workspace_lock(workspace):
+                for rel, content in generated.items():
+                    _atomic_write_text(workspace / rel, content)
+        iss_status = "blocked_fatal" if issue["type"] in FATAL_TYPES else "needs_input"
+        return {
+            "status": iss_status,
+            "model": model,
+            "transport": transport,
+            "issue": issue,
+            "partial_files": sorted(generated.keys()),
+            "error_type": issue["type"],
+            "error": f"[{issue['type']}] {issue['title']} — Needed: {issue['needed']}",
+        }
     if missing:
-        return {"status": "missing_files", "model": model, "transport": transport, "error": f"Missing target file blocks: {', '.join(missing)}"}
+        # Fast 1-shot formatting retry on HTTP endpoints when ===FILE:=== delimiters were omitted
+        if transport == "http" and base_url and api_key and not (abort_evt is not None and abort_evt.is_set()):
+            retry_hint = (
+                f"FORMAT ERROR: Your previous response omitted required ===FILE: ...=== delimiters for: "
+                f"{', '.join(missing)}. Output ONLY the complete file(s) using exact markers:\n"
+                + "\n".join(f"===FILE: {p}===\n<complete content>\n===END_FILE===" for p in missing)
+            )
+            try:
+                append_thinking(workspace, tid, f"[Format retry once for missing markers: {', '.join(missing)}]\n")
+                r_payload = json.dumps({
+                    "model": model,
+                    "messages": [
+                        {"role": "system", "content": sys_msg},
+                        {"role": "user", "content": user_msg + "\n\n" + retry_hint},
+                    ],
+                    "temperature": 0.1,
+                    "stream": False,
+                }).encode("utf-8")
+                r_req = urllib.request.Request(
+                    f"{base_url}/chat/completions",
+                    data=r_payload,
+                    headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
+                    method="POST",
+                )
+                with opener.open(r_req, timeout=90) as r_resp:
+                    r_data = json.loads(r_resp.read().decode("utf-8", errors="replace"))
+                r_choices = r_data.get("choices") or []
+                r_raw = str((r_choices[0].get("message") or {}).get("content", "")) if r_choices else ""
+                r_ext = extract_files(r_raw, clean_targets)
+                for p in missing:
+                    if p in r_ext:
+                        generated[p] = r_ext[p]
+                missing = [p for p in clean_targets if p not in generated]
+            except Exception:
+                pass
+        if missing:
+            return {"status": "missing_files", "model": model, "transport": transport, "error": f"Missing target file blocks: {', '.join(missing)}"}
 
     with _get_workspace_lock(workspace):
         ok, verify_out = _run_verify(workspace, generated, str(task.get("verify_cmd") or ""))
         if ok:
             for rel, content in generated.items():
                 _atomic_write_text(workspace / rel, content)
+        elif transport == "opencode-cli":
+            # Roll back any broken direct-disk tool edits to pre-run state (never follow symlinks)
+            for rel, orig_b in pre_bytes.items():
+                fp = workspace / rel
+                if fp.is_symlink():
+                    fp.unlink(missing_ok=True)
+                    continue
+                if not fp.resolve().is_relative_to(ws_resolved):
+                    continue
+                if orig_b is None:
+                    fp.unlink(missing_ok=True)
+                else:
+                    _atomic_write_text(fp, orig_b.decode("utf-8", errors="replace"))
     return {
         "status": "passed" if ok else "verify_failed",
         "model": model,
         "transport": transport,
+        "verified_in_dispatch": True,
         "error": "" if ok else verify_out[:300],
     }
+
+
+def _tail_err(text: str, limit: int = 400) -> str:
+    s = str(text or "").strip()
+    if len(s) <= limit:
+        return s
+    return "..." + s[-(limit - 3):]
 
 
 def _execute_batch(args: dict[str, Any], client: FleetClient, executor: FleetExecutor) -> dict[str, Any]:
@@ -469,6 +844,7 @@ def _execute_batch(args: dict[str, Any], client: FleetClient, executor: FleetExe
 
     results: list[dict[str, Any]] = []
     results_lock = threading.Lock()
+    ep_active_tasks: dict[str, set[str]] = {}
     t_batch0 = time.monotonic()
 
     wave_info = compute_task_waves(plan.get("tasks", []))
@@ -479,6 +855,12 @@ def _execute_batch(args: dict[str, Any], client: FleetClient, executor: FleetExe
     waves_executed = 0
 
     def _run_one_task(ep_id: str, task: dict[str, Any], wave_num: int) -> None:
+        from mcp_server.verify_report import (
+            format_scrap_memory_for_prompt,
+            load_scrap_report,
+            load_workspace_lessons,
+        )
+
         tid = str(task.get("id") or "task")
         started_at = round(time.time(), 3)
         t0 = time.monotonic()
@@ -488,70 +870,129 @@ def _execute_batch(args: dict[str, Any], client: FleetClient, executor: FleetExe
         attempts = 1
         transport = ""
 
+        # Inject auto-extracted input schemas/API/datasheet refs + remembered scrap post-mortem memory
+        base_instr = str(task.get("instruction") or "")
+        base_ep = str(ep_id or "").split(":", 1)[0].strip().lower()
+        active_ep_key = (
+            "antigravity" if base_ep in ("agy-cli", "antigravity", "agy")
+            else "nemotron" if base_ep in ("nvidia", "nemotron")
+            else "openai" if base_ep in ("openai", "codex")
+            else "deepseek" if base_ep in ("deepseek", "deepseek-dgx")
+            else base_ep
+        )
+        from mcp_server.spec_context import build_task_spec_context
+        instr_chunks = [base_instr]
+        spec_ctx = build_task_spec_context(
+            Path(ws),
+            task,
+            include_image_paths=active_ep_key in ("antigravity", "openai", "nemotron"),
+        )
+        if spec_ctx:
+            instr_chunks.append(spec_ctx)
+        scrap_mem = format_scrap_memory_for_prompt(
+            load_scrap_report(ws, tid),
+            load_workspace_lessons(ws, exclude_task_id=tid, role=str(task.get("role") or "")),
+        )
+        if scrap_mem:
+            instr_chunks.append(scrap_mem)
+        effective_instr = "\n\n".join(instr_chunks)
+        task_with_mem = dict(task)
+        task_with_mem["instruction"] = effective_instr
+
+        # Pre-flight context truncation warning for direct-HTTP endpoints
+        ctx_warn = ""
+        if active_ep_key not in ("antigravity", "openai", "nemotron"):
+            from mcp_server.executor import assess_context_truncation
+            cchk = assess_context_truncation(Path(ws), list(task.get("target_files") or []), list(task.get("context_files") or []))
+            if cchk.get("truncated"):
+                bad_f = list(cchk.get("truncated_files") or []) + list(cchk.get("dropped_files") or [])
+                ctx_warn = f"Context truncated/dropped ({', '.join(bad_f[:3])}) — consider agentic endpoint or trimming context_files"
+
         try:
-            store.update_task(tid, status="running", last_worker=ep_id)
+            store.update_task(tid, status="running", last_worker=ep_id, context_warning=ctx_warn)
         except Exception:
             pass
+        with results_lock:
+            s = ep_active_tasks.setdefault(active_ep_key, set())
+            s.add(tid)
+            active_label = ",".join(sorted(s))
+        try:
+            client.store.update(active_tasks={active_ep_key: active_label})
+        except Exception:
+            pass
+        try:
+            if ep_id == "agy-cli":
+                transport = "agy-cli"
+                res = ag_bridge.escalate_task(
+                    instruction=effective_instr,
+                    workspace_dir=ws,
+                    target_files=list(task.get("target_files") or []),
+                    context_files=list(task.get("context_files") or []),
+                    verify_cmd=str(task.get("verify_cmd") or ""),
+                    task_id=tid,
+                    auto_apply=True,
+                )
+                st = str(res.get("status") or "failed")
+                mdl = str(res.get("model") or "agy-cli")
+                err = _tail_err(res.get("error", ""), 500) if st != "passed" else ""
+                worker_label = f"agy-cli:{mdl}" if mdl and mdl != "agy-cli" else "agy-cli"
 
-        if ep_id == "agy-cli":
-            transport = "agy-cli"
+            elif ep_id in cloud_masters:
+                peer_res = _dispatch_openai_peer(task_with_mem, ep_id, ws, store=client.store)
+                st = str(peer_res.get("status") or "error")
+                mdl = str(peer_res.get("model") or ep_id)
+                transport = str(peer_res.get("transport") or "http")
+                err = _tail_err(peer_res.get("error") or "", 500) if st != "passed" else ""
+                worker_label = f"{ep_id}:{mdl}".strip(":")
+
+            else:
+                transport = "ollama"
+                assigned = str(task.get("assigned_node") or "auto")
+                pref_model = str(task.get("preferred_model") or "") if assigned in (ep_id, "auto", "") else ""
+                if not pref_model:
+                    try:
+                        sel_models = (client.store.read().get("selected_models") or {})
+                        pref_model = str(sel_models.get(ep_id) or "").strip()
+                    except Exception:
+                        pref_model = ""
+                try:
+                    res = executor.execute_task(
+                        instruction=effective_instr,
+                        workspace_dir=ws,
+                        target_files=list(task.get("target_files") or []),
+                        context_files=list(task.get("context_files") or []),
+                        verify_cmd=str(task.get("verify_cmd") or ""),
+                        preferred_node=ep_id,
+                        preferred_model=pref_model,
+                        max_retries=max_retries,
+                        auto_apply=True,
+                        task_id=tid,
+                        strict_node=True,
+                        strict_model=bool(pref_model),
+                    )
+                except Exception as exc:
+                    res = {"status": "failed", "node": ep_id, "model": pref_model, "last_error": str(exc)}
+                st = str(res.get("status") or "failed")
+                mdl = str(res.get("model") or "")
+                attempts = len(res.get("attempts") or []) or 1
+                err = _tail_err(res.get("last_error", res.get("reason", "")), 500) if st != "passed" else ""
+                worker_label = f"{ep_id}:{mdl}".strip(":")
+        finally:
+            with results_lock:
+                s = ep_active_tasks.get(active_ep_key)
+                if s is not None:
+                    s.discard(tid)
+                    if not s:
+                        ep_active_tasks.pop(active_ep_key, None)
+                        rem_label = ""
+                    else:
+                        rem_label = ",".join(sorted(s))
+                else:
+                    rem_label = ""
             try:
-                client.store.update(active_tasks={"antigravity": tid})
+                client.store.update(active_tasks={active_ep_key: rem_label})
             except Exception:
                 pass
-            try:
-                res = ag_bridge.escalate_task(
-                    instruction=str(task.get("instruction") or ""),
-                    workspace_dir=ws,
-                    target_files=list(task.get("target_files") or []),
-                    context_files=list(task.get("context_files") or []),
-                    verify_cmd=str(task.get("verify_cmd") or ""),
-                    task_id=tid,
-                    auto_apply=True,
-                )
-            finally:
-                try:
-                    client.store.update(active_tasks={"antigravity": ""})
-                except Exception:
-                    pass
-            st = str(res.get("status") or "failed")
-            mdl = str(res.get("model") or "agy-cli")
-            err = str(res.get("error", ""))[:400] if st != "passed" else ""
-            worker_label = f"agy-cli:{mdl}" if mdl and mdl != "agy-cli" else "agy-cli"
-
-        elif ep_id in cloud_masters:
-            peer_res = _dispatch_openai_peer(task, ep_id, ws, store=client.store)
-            st = str(peer_res.get("status") or "error")
-            mdl = str(peer_res.get("model") or ep_id)
-            transport = str(peer_res.get("transport") or "http")
-            err = str(peer_res.get("error") or "")[:400] if st != "passed" else ""
-            worker_label = f"{ep_id}:{mdl}".strip(":")
-
-        else:
-            transport = "ollama"
-            assigned = str(task.get("assigned_node") or "auto")
-            pref_model = str(task.get("preferred_model") or "") if assigned in (ep_id, "auto", "") else ""
-            try:
-                res = executor.execute_task(
-                    instruction=str(task.get("instruction") or ""),
-                    workspace_dir=ws,
-                    target_files=list(task.get("target_files") or []),
-                    context_files=list(task.get("context_files") or []),
-                    verify_cmd=str(task.get("verify_cmd") or ""),
-                    preferred_node=ep_id,
-                    preferred_model=pref_model,
-                    max_retries=max_retries,
-                    auto_apply=True,
-                    task_id=tid,
-                    strict_node=True,
-                )
-            except Exception as exc:
-                res = {"status": "failed", "node": ep_id, "model": pref_model, "last_error": str(exc)}
-            st = str(res.get("status") or "failed")
-            mdl = str(res.get("model") or "")
-            attempts = len(res.get("attempts") or []) or 1
-            err = str(res.get("last_error", res.get("reason", "")))[:400] if st != "passed" else ""
-            worker_label = f"{ep_id}:{mdl}".strip(":")
 
         finished_at = round(time.time(), 3)
         elapsed = round(time.monotonic() - t0, 2)
@@ -569,7 +1010,7 @@ def _execute_batch(args: dict[str, Any], client: FleetClient, executor: FleetExe
             status=st,
             elapsed_s=elapsed,
             attempts=attempts,
-            error=err[:300] if st != "passed" else "",
+            error=_tail_err(err, 400) if st != "passed" else "",
         )
         with results_lock:
             if st == "passed":
@@ -590,7 +1031,7 @@ def _execute_batch(args: dict[str, Any], client: FleetClient, executor: FleetExe
                 "elapsed_s": elapsed,
                 "target_files": list(task.get("target_files") or []),
                 "attempts": attempts,
-                "error": err[:300] if st != "passed" else "",
+                "error": _tail_err(err, 500) if st != "passed" else "",
             })
 
     # DAG Wave Scheduler:
@@ -645,6 +1086,7 @@ def _execute_batch(args: dict[str, Any], client: FleetClient, executor: FleetExe
                 })
             break
 
+        ready_now.sort(key=lambda t: (int(t.get("priority") or 999), str(t.get("id") or "")))
         waves_executed += 1
         endpoint_queues: dict[str, list[dict[str, Any]]] = {}
         unassigned_queue: list[dict[str, Any]] = []
@@ -659,8 +1101,14 @@ def _execute_batch(args: dict[str, Any], client: FleetClient, executor: FleetExe
             ep_low = ep.lower()
             if ep_low in agy_aliases:
                 endpoint_queues.setdefault("agy-cli", []).append(task)
-            elif ep_low in cloud_masters:
-                endpoint_queues.setdefault(ep_low, []).append(task)
+            elif ep_low in cloud_masters or ep_low in ("nvidia", "codex", "deepseek-dgx"):
+                canon_cloud = (
+                    "nemotron" if ep_low == "nvidia"
+                    else "openai" if ep_low == "codex"
+                    else "deepseek" if ep_low == "deepseek-dgx"
+                    else ep_low
+                )
+                endpoint_queues.setdefault(canon_cloud, []).append(task)
             else:
                 if ep not in eligible_by_id:
                     err_msg = f"Assigned endpoint '{ep}' is offline, disabled, or locked (strict pin — not rerouted)."
@@ -748,6 +1196,25 @@ def _execute_batch(args: dict[str, Any], client: FleetClient, executor: FleetExe
     failed = len(results) - passed - escalated
 
     remaining_ids = [str(t.get("id") or "") for t in store.pending_tasks()]
+    final_gate: dict[str, Any] | None = None
+    gate_failed = False
+    if not remaining_ids and failed == 0:
+        from mcp_server.pipeline_runner import run_pcb_final_acceptance_gate
+        final_gate = run_pcb_final_acceptance_gate(ws)
+        if final_gate.get("applicable"):
+            try:
+                from orchestrator.state import atomic_write_json as _awj, file_lock as _fl
+                with _fl(store.plan_path):
+                    cur_p = store.load_plan()
+                    cur_p["final_acceptance_gate"] = final_gate
+                    cur_p["updated_at"] = time.time()
+                    if not final_gate.get("ok"):
+                        cur_p["status"] = "erc_failed"
+                        gate_failed = True
+                    _awj(store.plan_path, cur_p)
+                    store._sync_status_md(cur_p)
+            except Exception:
+                gate_failed = not bool(final_gate.get("ok"))
     try:
         store.save_assignments({}, selected_task_ids=[])
     except Exception:
@@ -755,12 +1222,13 @@ def _execute_batch(args: dict[str, Any], client: FleetClient, executor: FleetExe
     if not _is_fast_mode(client):
         client.store.update(next_mode_hint="assign-chooser")
     return {
-        "ok": failed == 0,
+        "ok": failed == 0 and not gate_failed,
         "total": len(results),
         "passed": passed,
         "passed_by_worker": passed_by_worker,
         "escalated": escalated,
         "failed": failed,
+        "final_acceptance_gate": final_gate,
         "waves_executed": waves_executed,
         "max_wave": wave_info["max_wave"],
         "remaining_pending_ids": remaining_ids,
@@ -933,30 +1401,102 @@ def handle_tool_call(
         ws = _default_ws(args)
         store = PlanStore(ws)
         master_id = client.get_active_master().get("id", "deepseek")
-        plan = store.save_plan(
-            title=str(args["title"]),
-            summary=str(args.get("summary", "")),
-            tasks=list(args.get("tasks", [])),
-            checklist=list(args.get("checklist", [])),
-            master=master_id,
-            phases=args.get("phases"),
-            complexity_score=args.get("complexity_score"),
-            complexity_tier=str(args.get("complexity_tier") or ""),
-        )
+        try:
+            plan = store.save_plan(
+                title=str(args["title"]),
+                summary=str(args.get("summary", "")),
+                tasks=list(args.get("tasks", [])),
+                checklist=list(args.get("checklist", [])),
+                master=master_id,
+                phases=args.get("phases"),
+                complexity_score=args.get("complexity_score"),
+                complexity_tier=str(args.get("complexity_tier") or ""),
+                mode=str(args.get("mode") or "guard"),
+            )
+        except PlanOverwriteGuardError as exc:
+            return {
+                "ok": False,
+                "guarded": True,
+                "plan_path": str(store.plan_path),
+                "error": str(exc),
+                "counts": exc.counts,
+            }
         is_fast = _is_fast_mode(client)
         client.store.update(
             active_mode="auto-plan" if is_fast else "plan",
             active_plan_path=str(store.plan_path),
             next_mode_hint="" if is_fast else "assign-chooser",
         )
+        from mcp_server.pcb_template import audit_pcb_plan
+        from mcp_server.plan_analyzer import audit_plan_against_capabilities
+        pcb_advisories = audit_pcb_plan(plan.get("tasks", []))
+        cap_audit = audit_plan_against_capabilities(ws, plan, client=client)
         return {
             "ok": True,
             "plan_path": str(store.plan_path),
             "complexity_score": plan.get("complexity_score"),
             "complexity_tier": plan.get("complexity_tier"),
             "phase_count": len(plan.get("phases") or []),
+            "pcb_advisories": pcb_advisories,
+            "feasibility_score": cap_audit.get("feasibility_score"),
+            "capability_findings": cap_audit.get("findings"),
+            "manual_requirements": cap_audit.get("manual_requirements"),
             "plan": plan,
         }
+
+    if name == "fleet_update_plan":
+        ws = _default_ws(args)
+        store = PlanStore(ws)
+        master_id = client.get_active_master().get("id", "deepseek")
+        plan = store.update_plan_delta(
+            operations=list(args.get("operations") or []),
+            summary=str(args.get("summary") or ""),
+            author=master_id,
+        )
+        client.store.update(active_plan_path=str(store.plan_path))
+        return {
+            "ok": True,
+            "plan_path": str(store.plan_path),
+            "revision": plan.get("revision"),
+            "counts": compute_plan_counts(plan),
+            "latest_change": (plan.get("change_log") or [])[-1] if plan.get("change_log") else {},
+            "plan": plan,
+        }
+
+    if name == "fleet_plan_revisions":
+        ws = _default_ws(args)
+        store = PlanStore(ws)
+        action = str(args.get("action") or "list").strip().lower()
+        if action == "restore":
+            rev = int(args.get("rev") or 0)
+            if rev < 1:
+                raise ValueError("action='restore' requires positive integer `rev`")
+            plan = store.restore_revision(rev)
+            return {
+                "ok": True,
+                "plan_path": str(store.plan_path),
+                "restored_from_rev": rev,
+                "revision": plan.get("revision"),
+                "counts": compute_plan_counts(plan),
+            }
+        return {
+            "ok": True,
+            "plan_path": str(store.plan_path),
+            "revisions": store.list_revisions(),
+        }
+
+    if name == "fleet_analyze_plan":
+        from mcp_server.plan_analyzer import analyze_and_refine_plan
+        ws = _default_ws(args)
+        st_cfg = client.store.read()
+        return analyze_and_refine_plan(
+            ws,
+            client=client,
+            endpoint_id=str(args.get("endpoint_id") or st_cfg.get("replan_endpoint") or "auto"),
+            model_override=str(st_cfg.get("replan_model") or ""),
+            use_llm=bool(args.get("use_llm", True)),
+            auto_apply_refinements=bool(args.get("auto_apply_refinements", False)),
+        )
 
     if name == "fleet_get_plan":
         store = PlanStore(_default_ws(args))
@@ -966,10 +1506,31 @@ def handle_tool_call(
         return _execute_batch(args, client, executor)
 
     if name == "fleet_execute_task":
+        from mcp_server.verify_report import (
+            format_scrap_memory_for_prompt,
+            load_scrap_report,
+            load_workspace_lessons,
+        )
+
         ws = _default_ws(args)
         client.store.set_mode("auto-execute" if _is_fast_mode(client) else "execute")
+        single_tid = str(args.get("task_id") or "").strip()
+        single_instr = str(args["instruction"])
+        if single_tid:
+            single_role = ""
+            try:
+                ptask = next((t for t in PlanStore(ws).load_plan().get("tasks", []) if str(t.get("id") or "") == single_tid), None)
+                single_role = str((ptask or {}).get("role") or "")
+            except Exception:
+                pass
+            mem = format_scrap_memory_for_prompt(
+                load_scrap_report(ws, single_tid),
+                load_workspace_lessons(ws, exclude_task_id=single_tid, role=single_role),
+            )
+            if mem:
+                single_instr = f"{single_instr}\n\n{mem}"
         res = executor.execute_task(
-            instruction=str(args["instruction"]),
+            instruction=single_instr,
             workspace_dir=ws,
             target_files=list(args["target_files"]),
             context_files=list(args.get("context_files") or []),
@@ -1008,14 +1569,31 @@ def handle_tool_call(
         ag_bridge_ready = bool(sdk_status().get("available"))
         results_lock = threading.Lock()
 
+        task_status_by_id = {
+            str(t.get("id") or ""): str(t.get("status") or "pending").lower()
+            for t in plan.get("tasks", [])
+        }
+
         def _run_check(item: dict[str, Any]) -> dict[str, Any]:
             cmd = str(item.get("verify_cmd") or "").strip()
             eps = [str(e).strip() for e in (item.get("assigned_endpoints") or []) if str(e).strip()]
             ep_label = ",".join(eps) if eps else "local"
+            linked_tid = str(item.get("task_id") or "").strip()
+            if linked_tid and task_status_by_id.get(linked_tid) in ("pending", "running", "mcp_required", "aborted"):
+                return {
+                    "id": item["id"],
+                    "description": item["description"],
+                    "status": "waiting",
+                    "endpoint": ep_label,
+                    "started_at": round(time.time(), 3),
+                    "finished_at": round(time.time(), 3),
+                    "elapsed_s": 0.0,
+                    "evidence": f"Skipped — linked task {linked_tid} is {task_status_by_id.get(linked_tid)}.",
+                }
             started_at = round(time.time(), 3)
             t0 = time.monotonic()
             if not cmd:
-                if ep_label == "agy-cli" and ag_bridge_ready:
+                if ep_label.lower() in ("agy-cli", "antigravity", "agy") and ag_bridge_ready:
                     review_res = ag_bridge.review_check(
                         description=str(item["description"]),
                         workspace_dir=ws,
@@ -1040,9 +1618,8 @@ def handle_tool_call(
                     return {"id": item["id"], "description": item["description"], "status": st, "verification_type": "agy-cli", "endpoint": ep_label, "started_at": started_at, "finished_at": round(time.time(), 3), "elapsed_s": elapsed, "evidence": ev}
                 return {"id": item["id"], "description": item["description"], "status": "manual_review", "verification_type": "manual_review", "endpoint": ep_label, "started_at": started_at, "finished_at": round(time.time(), 3), "elapsed_s": 0.0, "evidence": "No shell verify_cmd provided (manual review required)."}
             try:
-                env = dict(os.environ)
-                env["PYTHONDONTWRITEBYTECODE"] = "1"
-                proc = subprocess.run(cmd, shell=True, cwd=ws, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+                from mcp_server.executor import safe_verify_env
+                proc = subprocess.run(cmd, shell=True, cwd=ws, env=safe_verify_env(), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
                 out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()[-600:]
                 st = "passed" if proc.returncode == 0 else "failed"
             except Exception as exc:
@@ -1084,7 +1661,19 @@ def handle_tool_call(
             if not linked:
                 continue
             cur_st = str(t.get("status") or "pending").lower()
-            if cur_st != "passed" and all(str(c.get("status") or "").lower() == "passed" for c in linked):
+            targets_ok = all(
+                not (Path(ws) / rel).is_symlink()
+                and (Path(ws) / rel).resolve().is_relative_to(Path(ws).resolve())
+                and (Path(ws) / rel).is_file()
+                and (Path(ws) / rel).stat().st_size > 0
+                for rel in (t.get("target_files") or [])
+                if str(rel).strip()
+            )
+            if (
+                cur_st not in ("passed", "aborted", "mcp_required")
+                and targets_ok
+                and all(str(c.get("status") or "").lower() == "passed" for c in linked)
+            ):
                 existing_worker = str(t.get("last_worker") or "").strip()
                 if not existing_worker:
                     eps = [str(e).strip() for e in (t.get("assigned_endpoints") or []) if str(e).strip()]
@@ -1100,27 +1689,13 @@ def handle_tool_call(
                 except Exception:
                     pass
 
-        # Refresh phase gate statuses from live checklist & task results
-        latest = store.load_plan()
-        if latest.get("phases"):
-            gates = compute_phase_gate_status(latest)
-            changed_g = False
-            for p in latest["phases"]:
-                pid = str(p.get("id") or "")
-                new_g = gates.get(pid, "pending")
-                if p.get("gate_status") != new_g:
-                    p["gate_status"] = new_g
-                    changed_g = True
-            if changed_g:
-                try:
-                    from orchestrator.state import atomic_write_json
-                    latest["updated_at"] = time.time()
-                    atomic_write_json(store.plan_path, latest)
-                    store._sync_status_md(latest)
-                except Exception:
-                    pass
+        # Refresh phase gate statuses atomically via PlanStore (holds _PLAN_LOCK + flock)
+        try:
+            store.refresh_phase_gates()
+        except Exception:
+            pass
 
-        all_ok = all(r["status"] in ("passed", "manual_review") for r in results)
+        all_ok = bool(results) and all(r["status"] == "passed" for r in results)
         try:
             store.save_checklist_assignments({}, selected_check_ids=[])
         except Exception:
@@ -1138,6 +1713,61 @@ def handle_tool_call(
             "remaining_open_checks": len(open_checks),
             "plan_status": store.load_plan().get("status"),
         }
+
+    if name == "fleet_raise_issue":
+        from mcp_server.issues import FATAL_TYPES, NEEDS_INPUT_TYPES, IssueStore
+        ws = _default_ws(args)
+        istore = IssueStore(ws)
+        rec = istore.raise_issue(
+            task_id=str(args.get("task_id") or ""),
+            issue_type=str(args.get("type") or "MISSING_INPUT"),
+            title=str(args.get("title") or ""),
+            needed=str(args.get("needed") or ""),
+            severity=str(args.get("severity") or "blocker"),
+            source=str(args.get("source") or "analyzer"),
+            default_suggestion=str(args.get("default_suggestion") or ""),
+            evidence=str(args.get("evidence") or ""),
+        )
+        pstore = PlanStore(ws)
+        tid = str(rec.get("task_id") or "")
+        if tid and pstore.load_plan():
+            open_cnt = len(istore.open_issues_for_task(tid))
+            new_st = "blocked_fatal" if rec["type"] in FATAL_TYPES else ("needs_input" if rec["type"] in NEEDS_INPUT_TYPES else "")
+            upd: dict[str, Any] = {"open_issue_count": open_cnt, "error_type": rec["type"]}
+            if new_st and rec["severity"] == "blocker":
+                upd.update(status=new_st, paused_branch=True, stage=f"Waiting on issue ({rec['type']})", last_error=f"[{rec['type']}] {rec['title']}")
+            pstore.update_task(tid, **upd)
+            pstore.refresh_phase_gates()
+        return {"ok": True, "issue": rec, "issues_md": str(istore.issues_md_path)}
+
+    if name == "fleet_resolve_issue":
+        from mcp_server.issues import IssueStore
+        ws = _default_ws(args)
+        istore = IssueStore(ws)
+        rec = istore.resolve_issue(
+            issue_id=str(args.get("issue_id") or ""),
+            resolution=str(args.get("resolution") or ""),
+            resolved_by="user",
+            attached_files=list(args.get("attached_files") or []),
+            accept_default=bool(args.get("accept_default", False)),
+        )
+        tid = str(rec.get("task_id") or "")
+        pstore = PlanStore(ws)
+        if tid and pstore.load_plan():
+            open_rem = istore.open_issues_for_task(tid)
+            upd = {"open_issue_count": len(open_rem)}
+            if bool(args.get("resume_task", True)) and not open_rem:
+                upd.update(
+                    status="pending",
+                    paused_branch=False,
+                    error_type="",
+                    stage="Issue resolved — ready to resume",
+                    last_error="",
+                    diagnosis_alert="",
+                )
+            pstore.update_task(tid, **upd)
+            pstore.refresh_phase_gates()
+        return {"ok": True, "issue": rec}
 
     return {"error": f"Unknown tool: {name}"}
 

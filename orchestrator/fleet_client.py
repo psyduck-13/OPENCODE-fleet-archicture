@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import json
 import os
 from pathlib import Path
@@ -19,6 +20,7 @@ from typing import Any
 from orchestrator.state import (
     DEFAULT_STATE_DIR,
     FleetStateStore,
+    atomic_write_json,
     load_fleet_config,
     load_json_safe,
     load_masters_config,
@@ -53,7 +55,7 @@ def opencode_live_usage(provider_id: str, window_hours: int = 24) -> dict[str, A
     active_cutoff = now_ms - 15_000
     target = provider_id.lower()
     try:
-        with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.5) as db:
+        with closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.5)) as db:
             rows = db.execute(
                 "SELECT time_created, time_updated, data FROM session_message "
                 "WHERE type='assistant' AND time_created >= ? ORDER BY time_created DESC LIMIT 300",
@@ -98,7 +100,7 @@ def opencode_active_context() -> dict[str, str]:
     db_path = Path.home() / ".local" / "share" / "opencode" / "opencode.db"
     if db_path.is_file():
         try:
-            with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.0) as db:
+            with closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.0)) as db:
                 row = db.execute(
                     "SELECT data FROM session_message WHERE type='assistant' ORDER BY time_created DESC LIMIT 1"
                 ).fetchone()
@@ -326,7 +328,10 @@ class FleetClient:
         self.fleet_config_path = fleet_config_path
         self.masters_config_path = masters_config_path
         self.store = state_store or FleetStateStore(fleet_config_path=fleet_config_path)
+        self._explicit_token: str | None = token
+        self._token_mtime: float = -1.0
         self.token = token if token is not None else load_node_token(DEFAULT_STATE_DIR)
+        self._refresh_token()
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         self._health_lock = threading.Lock()
         self._fail_counts: dict[str, int] = {}
@@ -336,6 +341,19 @@ class FleetClient:
         self._discovered_nodes: dict[str, dict[str, Any]] = self._load_discovered_nodes()
         self._last_discovery_at = 0.0
         self._last_subnet_sweep_at = 0.0
+
+    def _refresh_token(self) -> str:
+        if self._explicit_token is not None:
+            return self.token
+        tok_path = DEFAULT_STATE_DIR / "node.token"
+        try:
+            mt = tok_path.stat().st_mtime if tok_path.is_file() else 0.0
+            if mt != self._token_mtime:
+                self._token_mtime = mt
+                self.token = load_node_token(DEFAULT_STATE_DIR)
+        except OSError:
+            pass
+        return self.token
 
     def _load_discovered_nodes(self) -> dict[str, dict[str, Any]]:
         raw = load_json_safe(self._discovered_path, {})
@@ -349,10 +367,9 @@ class FleetClient:
 
     def _save_discovered_nodes(self) -> None:
         try:
-            self._discovered_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self._discovered_path.with_suffix(".json.tmp")
-            tmp.write_text(json.dumps(self._discovered_nodes, indent=2) + "\n", encoding="utf-8")
-            tmp.replace(self._discovered_path)
+            with self._health_lock:
+                snapshot = dict(self._discovered_nodes)
+            atomic_write_json(self._discovered_path, snapshot)
         except Exception:
             pass
 
@@ -372,8 +389,9 @@ class FleetClient:
 
     def _http(self, url: str, method: str = "GET", payload: dict[str, Any] | None = None, timeout: float = 3.0) -> dict[str, Any]:
         headers: dict[str, str] = {"X-Fleet-Orchestrator": self._local_orch_name()}
-        if self.token:
-            headers["Authorization"] = f"Bearer {self.token}"
+        tok = self._refresh_token()
+        if tok:
+            headers["Authorization"] = f"Bearer {tok}"
         data = None
         if payload is not None:
             data = json.dumps(payload).encode("utf-8")
@@ -602,6 +620,13 @@ class FleetClient:
                 for res in pool.map(_check_health, cand_ips):
                     if res:
                         with self._health_lock:
+                            # Deduplicate by node_id when a discovered node changes IP
+                            nid_new = str(res.get("id") or "")
+                            if nid_new:
+                                stale_ips = [k for k, v in self._discovered_nodes.items() if k != res["ip"] and str(v.get("id") or "") == nid_new]
+                                for sip in stale_ips:
+                                    self._discovered_nodes.pop(sip, None)
+                                    changed = True
                             prev = self._discovered_nodes.get(res["ip"])
                             if prev != res:
                                 self._discovered_nodes[res["ip"]] = res
@@ -623,7 +648,7 @@ class FleetClient:
         enabled_map = self.store.read().get("enabled_nodes", {})
         if not nodes:
             return []
-        stats_path = Path.home() / ".config" / "fleet-v2" / "node_stats.json"
+        stats_path = DEFAULT_STATE_DIR / "node_stats.json"
         node_stats = load_json_safe(stats_path, {}) if stats_path.is_file() else {}
         if not isinstance(node_stats, dict):
             node_stats = {}
@@ -664,11 +689,14 @@ class FleetClient:
                     return {"ok": False, "error": "model is required for switch_model"}
                 try:
                     res = self._http(f"{base}/v1/ollama/model", "POST", {"model": model}, timeout=120.0)
+                except urllib.error.HTTPError:
+                    # Never bypass node_agent auth/lock (401/403) or HTTP errors via direct Ollama
+                    raise
                 except Exception:
-                    # Direct Ollama fallback when node_agent isn't running yet
+                    # Direct Ollama fallback only when node_agent itself is unreachable
                     ip = "127.0.0.1" if node.get("is_local") else str(node.get("ip", "")).strip()
                     ollama_url = f"http://{ip}:{int(node.get('ollama_port', 11434))}"
-                    res = self._http(f"{ollama_url}/api/generate", "POST", {"model": model, "prompt": "", "keep_alive": "15m", "stream": False}, timeout=120.0)
+                    self._http(f"{ollama_url}/api/generate", "POST", {"model": model, "prompt": "", "keep_alive": "15m", "stream": False}, timeout=120.0)
                     res = {"ok": True, "message": f"Loaded {model} (direct Ollama)"}
                 if res.get("ok"):
                     self.store.set_node_model(node["id"], model)
@@ -676,6 +704,9 @@ class FleetClient:
             if action == "unload_model":
                 try:
                     return self._http(f"{base}/v1/ollama/unload", "POST", {"model": model} if model else {}, timeout=30.0)
+                except urllib.error.HTTPError:
+                    # Never bypass node_agent auth/lock (401/403) or HTTP errors via direct Ollama
+                    raise
                 except Exception:
                     if not model:
                         return {"ok": False, "error": "model name required for direct Ollama unload"}

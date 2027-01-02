@@ -16,13 +16,16 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import urllib.request
+from pathlib import Path
 from typing import Any
 
 from PySide6 import QtCore as C, QtGui as G, QtWidgets as W
@@ -79,22 +82,59 @@ def compute_node_status(online: bool, orch_enabled: bool, ollama_state: str, loa
     return "ON-(idle)", "#0F3E46", "#67E8F9"
 
 
+def _is_loopback_url(url: str) -> bool:
+    try:
+        host = (urllib.parse.urlparse(url).hostname or "").lower()
+        return host in ("127.0.0.1", "localhost", "::1")
+    except Exception:
+        return False
+
+
+def _load_local_node_token() -> str:
+    env_tok = os.environ.get("FLEET_NODE_TOKEN", "").strip()
+    if env_tok:
+        return env_tok
+    tok_path = Path.home() / ".config" / "fleet-v2" / "node.token"
+    try:
+        if tok_path.is_file():
+            return tok_path.read_text(encoding="utf-8").strip()
+    except OSError:
+        pass
+    return ""
+
+
 def _http_json(url: str, method: str = "GET", payload: dict[str, Any] | None = None, timeout: float = 15.0) -> dict[str, Any]:
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
-    headers = {"Content-Type": "application/json"} if data is not None else {}
+    headers: dict[str, str] = {"X-Fleet-Control": "1"}
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    if not _is_loopback_url(url):
+        tok = _load_local_node_token()
+        if tok:
+            headers["Authorization"] = f"Bearer {tok}"
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     with opener.open(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8", errors="replace"))
 
 
+_SAFE_MODEL_RE = re.compile(r"^[A-Za-z0-9._:/@-]+$")
+_SAFE_URL_RE = re.compile(r"^https?://[A-Za-z0-9._:\[\]-]+$")
+
+
 def _launch_ollama_terminal(model: str, ollama_url: str = "") -> tuple[bool, str]:
+    clean_model = model.strip() if model and model.strip() else ""
+    clean_url = ollama_url.strip() if ollama_url and ollama_url.strip() else ""
+    if clean_model and not _SAFE_MODEL_RE.match(clean_model):
+        return False, f"Refusing unsafe model name: {clean_model!r}"
+    if clean_url and not _SAFE_URL_RE.match(clean_url):
+        return False, f"Refusing unsafe Ollama URL: {clean_url!r}"
     if os.name == "nt":
-        clean_model = model.strip() if model and model.strip() else ""
-        clean_url = ollama_url.strip() if ollama_url and ollama_url.strip() else ""
-        inner = f"ollama run {clean_model}" if clean_model else "ollama list"
-        ps_cmd = (f"$env:OLLAMA_HOST='{clean_url}'; " if clean_url else "") + inner
-        env_cmd = (f"set OLLAMA_HOST={clean_url} && " if clean_url else "") + inner
+        ps_url = clean_url.replace("'", "''")
+        ps_model = clean_model.replace("'", "''")
+        inner = f"ollama run '{ps_model}'" if ps_model else "ollama list"
+        ps_cmd = (f"$env:OLLAMA_HOST='{ps_url}'; " if ps_url else "") + inner
+        env_cmd = (f'set "OLLAMA_HOST={clean_url}" && ' if clean_url else "") + (f"ollama run {clean_model}" if clean_model else "ollama list")
         for binary, argv in (
             ("wt", ["wt", "powershell", "-NoExit", "-Command", ps_cmd]),
             ("powershell", ["powershell", "-NoExit", "-Command", ps_cmd]),
@@ -148,17 +188,35 @@ class OrchestratorLinksGraph(W.QFrame):
         self._timer = C.QTimer(self)
         self._timer.setInterval(33)
         self._timer.timeout.connect(self._tick)
-        self._timer.start()
+
+    def _sync_anim_timer(self) -> None:
+        has_active = any(bool(o.get("active") or o.get("probing")) for o in self._orchs)
+        if self.isVisible() and has_active:
+            if not self._timer.isActive():
+                self._timer.start()
+        elif self._timer.isActive():
+            self._timer.stop()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._sync_anim_timer()
+
+    def hideEvent(self, event) -> None:
+        self._timer.stop()
+        super().hideEvent(event)
 
     def _tick(self) -> None:
         self._phase = (self._phase + 0.022) % 1.0
         if self.isVisible():
             self.update()
+        else:
+            self._timer.stop()
 
     def update_state(self, node_name: str, node_sub: str, orchestrators: list[dict[str, Any]]) -> None:
         self._node_name = str(node_name or "This Node")
         self._node_sub = str(node_sub or "idle")
         self._orchs = list(orchestrators or [])
+        self._sync_anim_timer()
         self.update()
 
     @staticmethod
@@ -433,13 +491,25 @@ class MiniActivityBar(W.QWidget):
 
     def _tick(self) -> None:
         self._phase = (self._phase + 0.032) % 1.0
-        self.update()
+        if self.isVisible():
+            self.update()
+        else:
+            self._timer.stop()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if self._mode in ("loading", "active") and not self._timer.isActive():
+            self._timer.start()
+
+    def hideEvent(self, event) -> None:
+        self._timer.stop()
+        super().hideEvent(event)
 
     def set_state(self, mode: str, color: str, value: float = 0.0) -> None:
         self._mode = mode
         self._color = G.QColor(color)
         self._value = max(0.0, min(100.0, value))
-        if mode in ("loading", "active"):
+        if mode in ("loading", "active") and self.isVisible():
             if not self._timer.isActive():
                 self._timer.start()
         else:
@@ -667,11 +737,23 @@ class NodeWidget(W.QWidget):
         self._snapshot_ready.connect(self.apply_snapshot)
         self._action_done.connect(self._show_feedback)
 
+        self._poll_inflight = False
         self._poll_timer = C.QTimer(self)
         self._poll_timer.setInterval(2500)
         self._poll_timer.timeout.connect(self.poll_async)
         self._poll_timer.start()
         self.poll_async()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if hasattr(self, "_poll_timer") and not self._poll_timer.isActive():
+            self._poll_timer.start()
+            self.poll_async()
+
+    def hideEvent(self, event) -> None:
+        if hasattr(self, "_poll_timer"):
+            self._poll_timer.stop()
+        super().hideEvent(event)
 
     def _setup_tray(self) -> W.QSystemTrayIcon | None:
         if not W.QSystemTrayIcon.isSystemTrayAvailable():
@@ -877,12 +959,18 @@ class NodeWidget(W.QWidget):
         self._show_feedback(msg, ok)
 
     def poll_async(self) -> None:
+        if self._poll_inflight:
+            return
+        self._poll_inflight = True
+
         def _fetch():
             try:
                 snap = _http_json(f"{self.agent_url}/v1/status?peers=0", "GET", timeout=3.0)
                 self._snapshot_ready.emit(snap)
             except Exception as exc:
                 self._snapshot_ready.emit({"online": False, "error": str(exc)})
+            finally:
+                self._poll_inflight = False
 
         threading.Thread(target=_fetch, daemon=True).start()
 
@@ -915,15 +1003,16 @@ class NodeWidget(W.QWidget):
         loaded_name = loaded[0] if loaded else ""
         self.loaded_lbl.setText(f"Loaded: {loaded_name}" if loaded_name else "No model loaded")
 
-        if installed and installed != self._last_models:
+        if installed != self._last_models:
             cur = self.model_combo.currentText()
             self.model_combo.blockSignals(True)
             self.model_combo.clear()
-            self.model_combo.addItems(installed)
-            if loaded_name and loaded_name in installed:
-                self.model_combo.setCurrentText(loaded_name)
-            elif cur in installed:
-                self.model_combo.setCurrentText(cur)
+            if installed:
+                self.model_combo.addItems(installed)
+                if loaded_name and loaded_name in installed:
+                    self.model_combo.setCurrentText(loaded_name)
+                elif cur in installed:
+                    self.model_combo.setCurrentText(cur)
             self.model_combo.blockSignals(False)
             self._last_models = list(installed)
             self._last_loaded = loaded_name

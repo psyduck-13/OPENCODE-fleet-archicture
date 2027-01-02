@@ -1,0 +1,54 @@
+{
+  "skill": "coding-architecture",
+  "title": "Software Engineering, APIs, MCP & Architecture",
+  "supported_actions": [
+    "spec_and_constitution_authoring",
+    "architecture_and_interface_spec",
+    "modular_python_js_ts_c_implementation",
+    "cli_and_rest_api_development",
+    "mcp_server_and_tool_development",
+    "unit_and_integration_test_authoring",
+    "playwright_e2e_verification",
+    "code_review_and_security_audit",
+    "differential_security_review",
+    "systematic_debugging_and_rca",
+    "compound_lessons_capture",
+    "refactoring_and_bug_fixing",
+    "documentation_and_readme_updates"
+  ],
+  "unsupported_actions": [
+    "production_cloud_deployment_without_credentials",
+    "paid_third_party_account_creation",
+    "solving_captchas_or_bypassing_auth",
+    "physical_device_testing_without_emulator"
+  ],
+  "preferred_builder_pattern": "1 module or 1 test file per subtask",
+  "required_tools": ["python3"],
+  "optional_tools": ["node", "npm", "pytest"],
+  "required_mcp_for_gui": "",
+  "max_target_files_per_task": 2,
+  "max_direct_http_context_chars": 12000,
+  "recommended_endpoints": {
+    "multi_file_refactor_or_repo_search": "agentic_cli",
+    "single_module_or_unit_test": "direct_http",
+    "security_or_final_review": "agentic_cli"
+  },
+  "anti_patterns": [
+    {
+      "pattern": "missing_verify_cmd",
+      "reason": "Every coding task should declare a runnable behavioral verify_cmd (unittest/pytest/py_compile/npm test)."
+    },
+    {
+      "pattern": "syntax_only_verify_cmd",
+      "reason": "Never accept py_compile alone as completion; run behavioral assertions covering normal + edge cases."
+    },
+    {
+      "pattern": "blind_retry_without_root_cause",
+      "reason": "Reproduce and isolate root cause first; raise ===ISSUE=== when blocked on missing specs or inputs."
+    },
+    {
+      "pattern": "bundling_impl_and_tests_in_one_large_task",
+      "reason": "Split implementation module and test suite when >2 target files or large context."
+    }
+  ]
+}

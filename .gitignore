@@ -15,3 +15,11 @@ config/masters.json
 *.pid
 *.tmp
 opencode.json
+
+# Workspaces, benchmarks, generated CAD/PCB & scratch files (NEVER commit)
+workspaces/
+workflow-*/
+benchmark-*/
+manual-test-*/
+*.dsn
+*.ses

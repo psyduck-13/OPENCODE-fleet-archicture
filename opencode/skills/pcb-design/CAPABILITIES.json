@@ -1,0 +1,70 @@
+{
+  "skill": "pcb-design",
+  "title": "PCB / KiCad / Electronics Engineering",
+  "supported_actions": [
+    "open_source_reference_audit",
+    "datasheet_checklist_extraction",
+    "ascii_power_tree_and_pdn_math",
+    "digikey_mouser_lcsc_bom_csv",
+    "ref_per_passive_bom_expansion",
+    "mcu_pinmap_and_jst_harness_csv",
+    "local_kicad_library_indexing",
+    "real_kicad_symbol_instantiation",
+    "python_schematic_builder_scripts",
+    "hierarchical_kicad_sheet_assembly",
+    "kicad_cli_netlist_export",
+    "kicad_cli_erc_and_drc_checks",
+    "datasheet_compliance_netlist_audit",
+    "netlist_connectivity_hygiene_audit",
+    "jlcpcb_bom_cpl_gerber_export"
+  ],
+  "unsupported_actions": [
+    "physical_board_flashing_or_bringup",
+    "live_oscilloscope_or_logic_analyzer_testing",
+    "hand_typed_raw_kicad_sch_over_10kb",
+    "physical_solder_rework_or_smoke_testing",
+    "guaranteed_vendor_stock_without_live_api"
+  ],
+  "preferred_builder_pattern": "scripts/gen_sch_<section>.py",
+  "required_tools": ["python3", "kicad-cli"],
+  "required_mcp_for_gui": "kicad",
+  "max_target_files_per_task": 2,
+  "max_direct_http_context_chars": 12000,
+  "recommended_endpoints": {
+    "datasheet_pdf_extraction": "agentic_cli",
+    "multi_file_or_library_discovery": "agentic_cli",
+    "large_bom_or_passive_expansion": "python_generator_script",
+    "single_file_math_or_script": "direct_http",
+    "schematic_review_and_erc": "agentic_cli"
+  },
+  "anti_patterns": [
+    {
+      "pattern": "raw_kicad_sch_without_python_builder",
+      "reason": "Direct LLM output of raw .kicad_sch S-expressions causes truncation and syntax errors; generate via compact Python builder scripts + kicad-cli netlist check."
+    },
+    {
+      "pattern": "prose_only_passives_in_bom",
+      "reason": "Listing passives as text in a BOM column (e.g. '10uF + 100nF x8') omits real C*/R*/L* components from schematics; expand every passive to its own ref row via scripts/expand_passives.py."
+    },
+    {
+      "pattern": "synthetic_sequential_pin_boxes",
+      "reason": "Emitting fabricated Custom:* boxes with sequential pins 1..N hides wrong packages, missing EP pads, and dropped pins; instantiate real .kicad_sym definitions."
+    },
+    {
+      "pattern": "missing_external_flash_or_straps",
+      "reason": "Always capture requires_external_flash, rail voltages, and floating strapping pins in docs/datasheet_checklist.json before drawing schematics."
+    },
+    {
+      "pattern": "self_referential_netlist_check",
+      "reason": "Comparing Board.net only against simplified BOM/pinmap misses datasheet omissions; run scripts/verify_datasheet_compliance.py against docs/datasheet_checklist.json."
+    },
+    {
+      "pattern": "generic_package_as_exact_footprint",
+      "reason": "Labels like SOT-223 or SOIC-8 are search hints, never exact KiCad footprint IDs."
+    },
+    {
+      "pattern": "missing_output_artifact_in_targets",
+      "reason": "Declare generated outputs alongside scripts/gen_*.py so verify rollback works cleanly."
+    }
+  ]
+}
